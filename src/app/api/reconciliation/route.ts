@@ -1,320 +1,184 @@
 import { NextResponse } from 'next/server';
-import { getDb } from '@/database/connection';
-import { calculateMatchScore, classifyMatch, generateExplanation, type MatchScore } from '@/lib/reconciliation-engine';
+import { bulkUpdate, insertMany, query, queryOne, transaction } from '@/database/connection';
+import { runReconciliation, type ManualDecision } from '@/lib/reconciliation-engine';
 import { v4 as uuidv4 } from 'uuid';
 import { errorMessage } from '@/lib/api';
+import { getSessionUser, requireAdmin } from '@/lib/auth';
+import { logAudit } from '@/lib/audit';
 import type {
-  Settings, Invoice, BankTransaction, PaymentTransaction,
-  ReconciliationRun, ReconciliationResultDraft, ExceptionDraft, CountRow,
+  Settings, Invoice, BankTransaction, PaymentTransaction, ReconciliationRun,
 } from '@/lib/types';
 
-type Candidate = { type: 'payment'; data: PaymentTransaction } | { type: 'bank'; data: BankTransaction };
+interface ManualDecisionRow {
+  invoice_id: string | null;
+  payment_transaction_id: string | null;
+  bank_transaction_id: string | null;
+  status: string;
+  created_at: string;
+}
 
-export async function POST() {
+const DEFAULT_SETTINGS: Settings = {
+  id: 'default',
+  date_tolerance_days: 7,
+  amount_tolerance: 10,
+  auto_match_threshold: 95,
+  review_threshold: 70,
+  currency: 'INR',
+  updated_at: new Date(0).toISOString(),
+};
+
+export async function POST(request: Request) {
   try {
-    const db = getDb();
+    const auth = await requireAdmin(request);
+    if (auth instanceof NextResponse) return auth;
+    const user = auth.user;
+
     const startTime = Date.now();
 
-    // Get settings
-    const settingsRow = db.prepare('SELECT * FROM settings LIMIT 1').get() as unknown as Settings | undefined;
-    const settings: Settings = settingsRow || {
-      id: 'default', date_tolerance_days: 7, amount_tolerance: 10, auto_match_threshold: 95,
-      review_threshold: 70, currency: 'INR', updated_at: new Date().toISOString(),
-    };
+    const settingsRow = await queryOne<Settings>('SELECT * FROM settings LIMIT 1');
+    const settings = settingsRow || DEFAULT_SETTINGS;
 
-    // Get all data
-    const invoices = db.prepare('SELECT * FROM invoices WHERE status != ?').all('cancelled') as unknown as Invoice[];
-    const bankTxns = db.prepare('SELECT * FROM bank_transactions WHERE transaction_type = ?').all('credit') as unknown as BankTransaction[];
-    const payTxns = db.prepare('SELECT * FROM payment_transactions WHERE status = ?').all('completed') as unknown as PaymentTransaction[];
+    // Load the three sources. The engine itself filters out cancelled invoices,
+    // failed payments and non-credit bank rows, so all rows are loaded here.
+    const invoices = await query<Invoice>("SELECT * FROM invoices ORDER BY invoice_id, id");
+    const bankTxns = await query<BankTransaction>('SELECT * FROM bank_transactions ORDER BY transaction_id, id');
+    const payTxns = await query<PaymentTransaction>('SELECT * FROM payment_transactions ORDER BY payment_id, id');
 
-    // Create run
+    // Manual decisions (approve / reject / flag) from any earlier run are applied
+    // to the new run. Only one decision per (invoice, payment, bank) tuple is kept:
+    // the most recent one.
+    const manualRows = await query<ManualDecisionRow>(
+      `SELECT invoice_id, payment_transaction_id, bank_transaction_id, status, created_at
+       FROM reconciliation_results
+       WHERE is_manual = TRUE
+       ORDER BY created_at ASC`,
+    );
+    const latestDecisions = new Map<string, ManualDecision>();
+    for (const row of manualRows) {
+      const key = `${row.invoice_id ?? ''}|${row.payment_transaction_id ?? ''}|${row.bank_transaction_id ?? ''}`;
+      const createdAt = Date.parse(row.created_at) || 0;
+      const previous = latestDecisions.get(key);
+      if (previous && previous.createdAt > createdAt) continue;
+      latestDecisions.set(key, {
+        invoiceId: row.invoice_id,
+        paymentId: row.payment_transaction_id,
+        bankId: row.bank_transaction_id,
+        status: row.status,
+        createdAt,
+      });
+    }
+
+    // Pure computation first - the database is only touched once we have a result.
+    const output = runReconciliation({
+      invoices,
+      payments: payTxns,
+      bankTransactions: bankTxns,
+      settings,
+      manualDecisions: [...latestDecisions.values()],
+    });
+
+    const summary = output.summary;
     const runId = uuidv4();
-    db.prepare(`INSERT INTO reconciliation_runs (id, run_date, records_processed, matches_found, review_required, unmatched_count, processing_time_ms, status, created_at) VALUES (?, ?, 0, 0, 0, 0, 0, 'running', ?)`).run(runId, new Date().toISOString(), new Date().toISOString());
-
-    // Clear old results for fresh run
-    db.prepare('DELETE FROM reconciliation_results WHERE run_id = ?').run(runId);
-    db.prepare('DELETE FROM exceptions').run();
-
-    // Reset all match statuses
-    db.prepare("UPDATE invoices SET match_status = 'unmatched'").run();
-    db.prepare("UPDATE bank_transactions SET match_status = 'unmatched'").run();
-    db.prepare("UPDATE payment_transactions SET match_status = 'unmatched'").run();
-
-    const results: ReconciliationResultDraft[] = [];
-    const exceptions: ExceptionDraft[] = [];
-    const matchedBankIds = new Set<string>();
-    const matchedPayIds = new Set<string>();
-    let matchesFound = 0;
-    let reviewRequired = 0;
-    let unmatchedCount = 0;
-
-    // Process each invoice
-    for (const invoice of invoices) {
-      let bestScore = 0;
-      let bestMatch: Candidate | null = null;
-      let bestType: string = 'unmatched';
-      let bestScores: MatchScore | null = null;
-
-      // Try matching against payment transactions
-      for (const payTxn of payTxns) {
-        if (matchedPayIds.has(payTxn.id)) continue;
-
-        const score = calculateMatchScore({
-          invoiceRef: invoice.reference_number,
-          paymentRef: payTxn.reference_number,
-          invoiceAmount: invoice.total_amount,
-          paymentAmount: payTxn.amount,
-          customerName: invoice.customer_name,
-          payerName: payTxn.customer_name,
-          invoiceDate: invoice.invoice_date,
-          paymentDate: payTxn.payment_date,
-          settings: { date_tolerance_days: settings.date_tolerance_days, amount_tolerance: settings.amount_tolerance },
-        });
-
-        if (score.total > bestScore) {
-          bestScore = score.total;
-          bestMatch = { type: 'payment', data: payTxn };
-          bestScores = score;
-        }
-      }
-
-      // Try matching against bank transactions
-      for (const bankTxn of bankTxns) {
-        if (matchedBankIds.has(bankTxn.id)) continue;
-
-        const score = calculateMatchScore({
-          invoiceRef: invoice.reference_number,
-          bankRef: bankTxn.reference_number,
-          invoiceAmount: invoice.total_amount,
-          paymentAmount: bankTxn.amount,
-          customerName: invoice.customer_name,
-          payerName: bankTxn.payer_name,
-          invoiceDate: invoice.invoice_date,
-          bankDate: bankTxn.transaction_date,
-          settings: { date_tolerance_days: settings.date_tolerance_days, amount_tolerance: settings.amount_tolerance },
-        });
-
-        if (score.total > bestScore) {
-          bestScore = score.total;
-          bestMatch = { type: 'bank', data: bankTxn };
-          bestScores = score;
-        }
-      }
-
-      if (bestMatch && bestScore >= 15) {
-        const scores = bestScores!;
-        bestType = classifyMatch(bestScore, settings.auto_match_threshold, settings.review_threshold);
-
-        // Check for overpayment/underpayment
-        const payAmount = bestMatch.data.amount;
-        if (bestType !== 'unmatched') {
-          if (payAmount > invoice.total_amount * 1.01) {
-            bestType = 'overpayment';
-          } else if (payAmount < invoice.total_amount * 0.95) {
-            bestType = invoice.paid_amount > 0 ? 'partial' : 'underpayment';
-          }
-        }
-
-        const explanation = generateExplanation({
-          invoiceId: invoice.invoice_id,
-          paymentId: bestMatch.type === 'payment' ? bestMatch.data.payment_id : undefined,
-          bankTxnId: bestMatch.type === 'bank' ? bestMatch.data.transaction_id : undefined,
-          score: bestScores!,
-          matchType: bestType,
-        });
-
-        const resultId = uuidv4();
-        const result: ReconciliationResultDraft = {
-          id: resultId,
-          run_id: runId,
-          invoice_id: invoice.id,
-          bank_transaction_id: bestMatch.type === 'bank' ? bestMatch.data.id : null,
-          payment_transaction_id: bestMatch.type === 'payment' ? bestMatch.data.id : null,
-          match_type: bestType,
-          confidence_score: bestScore,
-          reference_similarity: scores.reference,
-          amount_similarity: scores.amount,
-          customer_similarity: scores.customer,
-          date_similarity: scores.date,
-          description_similarity: scores.description,
-          status: bestScore >= settings.auto_match_threshold ? 'approved' : bestScore >= settings.review_threshold ? 'pending' : 'pending',
-          ai_explanation: explanation,
-        };
-
-        results.push(result);
-
-        // Update statuses
-        if (bestMatch.type === 'bank') {
-          matchedBankIds.add(bestMatch.data.id);
-          db.prepare("UPDATE bank_transactions SET match_status = ? WHERE id = ?").run(
-            bestType === 'exact' || bestType === 'fuzzy' ? 'matched' : bestType, bestMatch.data.id
-          );
-        } else {
-          matchedPayIds.add(bestMatch.data.id);
-          db.prepare("UPDATE payment_transactions SET match_status = ? WHERE id = ?").run(
-            bestType === 'exact' || bestType === 'fuzzy' ? 'matched' : bestType, bestMatch.data.id
-          );
-        }
-
-        const invMatchStatus = bestType === 'exact' || bestType === 'fuzzy' ? 'matched' : bestType === 'partial' ? 'partial' : bestType;
-        db.prepare("UPDATE invoices SET match_status = ?, paid_amount = ?, outstanding = ? WHERE id = ?").run(
-          invMatchStatus,
-          bestMatch.data.amount,
-          Math.max(0, invoice.total_amount - bestMatch.data.amount),
-          invoice.id
-        );
-
-        if (bestScore >= settings.auto_match_threshold) {
-          matchesFound++;
-        } else if (bestScore >= settings.review_threshold) {
-          reviewRequired++;
-          exceptions.push({
-            id: uuidv4(),
-            type: 'amount_mismatch',
-            priority: 'medium',
-            status: 'open',
-            owner: '',
-            amount: invoice.total_amount,
-            invoice_id: invoice.id,
-            payment_id: bestMatch.type === 'payment' ? bestMatch.data.id : null,
-            bank_transaction_id: bestMatch.type === 'bank' ? bestMatch.data.id : null,
-            description: `Invoice ${invoice.invoice_id} matched with ${bestScore.toFixed(1)}% confidence - requires review.`,
-          });
-        } else {
-          unmatchedCount++;
-          exceptions.push({
-            id: uuidv4(),
-            type: 'unmatched_invoice',
-            priority: invoice.total_amount > 100000 ? 'high' : 'medium',
-            status: 'open',
-            owner: '',
-            amount: invoice.total_amount,
-            invoice_id: invoice.id,
-            payment_id: null,
-            bank_transaction_id: null,
-            description: `Invoice ${invoice.invoice_id} from ${invoice.customer_name} for ${invoice.total_amount} has low-confidence match (${bestScore.toFixed(1)}%). Manual review needed.`,
-          });
-        }
-      } else {
-        // No match found
-        unmatchedCount++;
-        const resultId = uuidv4();
-        results.push({
-          id: resultId,
-          run_id: runId,
-          invoice_id: invoice.id,
-          bank_transaction_id: null,
-          payment_transaction_id: null,
-          match_type: 'unmatched',
-          confidence_score: 0,
-          reference_similarity: 0,
-          amount_similarity: 0,
-          customer_similarity: 0,
-          date_similarity: 0,
-          description_similarity: 0,
-          status: 'pending',
-          ai_explanation: `No matching transaction found for invoice ${invoice.invoice_id} from ${invoice.customer_name} for amount ${invoice.total_amount}.`,
-        });
-
-        // Create exception
-        exceptions.push({
-          id: uuidv4(),
-          type: 'unmatched_invoice',
-          priority: invoice.total_amount > 100000 ? 'high' : 'medium',
-          status: 'open',
-          owner: '',
-          amount: invoice.total_amount,
-          invoice_id: invoice.id,
-          payment_id: null,
-          bank_transaction_id: null,
-          description: `Invoice ${invoice.invoice_id} from ${invoice.customer_name} for ${invoice.total_amount} has no matching payment or bank transaction.`,
-        });
-      }
-    }
-
-    // Detect duplicates
-    const allPayByRef = new Map<string, PaymentTransaction[]>();
-    for (const pt of payTxns) {
-      const ref = pt.reference_number || pt.payment_id;
-      if (!allPayByRef.has(ref)) allPayByRef.set(ref, []);
-      allPayByRef.get(ref)!.push(pt);
-    }
-
-    for (const [ref, txns] of allPayByRef) {
-      if (txns.length > 1) {
-        for (const txn of txns.slice(1)) {
-          if (!matchedPayIds.has(txn.id)) {
-            exceptions.push({
-              id: uuidv4(),
-              type: 'duplicate_payment',
-              priority: 'medium',
-              status: 'open',
-              owner: '',
-              amount: txn.amount,
-              invoice_id: null,
-              payment_id: txn.id,
-              bank_transaction_id: null,
-              description: `Potential duplicate payment: ${txn.payment_id} with reference ${ref} for amount ${txn.amount}.`,
-            });
-          }
-        }
-      }
-    }
-
-    // Batch insert results
-    const insertResult = db.prepare(`
-      INSERT INTO reconciliation_results (id, run_id, invoice_id, bank_transaction_id, payment_transaction_id, match_type, confidence_score, reference_similarity, amount_similarity, customer_similarity, date_similarity, description_similarity, status, ai_explanation, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-    `);
-    const resultMany = db.transaction((items: ReconciliationResultDraft[]) => {
-      for (const r of items) {
-        insertResult.run(r.id, r.run_id, r.invoice_id, r.bank_transaction_id, r.payment_transaction_id, r.match_type, r.confidence_score, r.reference_similarity, r.amount_similarity, r.customer_similarity, r.date_similarity, r.description_similarity, r.status, r.ai_explanation);
-      }
-    });
-    resultMany(results);
-
-    // Batch insert exceptions
-    const insertExc = db.prepare(`
-      INSERT INTO exceptions (id, type, priority, status, owner, amount, invoice_id, payment_id, bank_transaction_id, description, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-    `);
-    const excMany = db.transaction((items: ExceptionDraft[]) => {
-      for (const e of items) {
-        insertExc.run(e.id, e.type, e.priority, e.status, e.owner, e.amount, e.invoice_id, e.payment_id, e.bank_transaction_id, e.description);
-      }
-    });
-    excMany(exceptions);
-
-    // Update unmatched bank/payment
-    for (const bt of bankTxns) {
-      if (!matchedBankIds.has(bt.id)) {
-        db.prepare("UPDATE bank_transactions SET match_status = 'unmatched' WHERE id = ?").run(bt.id);
-      }
-    }
-    for (const pt of payTxns) {
-      if (!matchedPayIds.has(pt.id)) {
-        db.prepare("UPDATE payment_transactions SET match_status = 'unmatched' WHERE id = ?").run(pt.id);
-      }
-    }
-
+    const now = new Date().toISOString();
     const processingTime = Date.now() - startTime;
 
-    // Update run
-    db.prepare(`UPDATE reconciliation_runs SET records_processed = ?, matches_found = ?, review_required = ?, unmatched_count = ?, processing_time_ms = ?, status = 'completed' WHERE id = ?`).run(
-      invoices.length, matchesFound, reviewRequired, unmatchedCount, processingTime, runId
-    );
+    await transaction(async (sql) => {
+      await insertMany(
+        sql,
+        'reconciliation_runs',
+        ['id', 'run_date', 'records_processed', 'matches_found', 'review_required', 'unmatched_count', 'processing_time_ms', 'status', 'created_at'],
+        [[runId, now, summary.records_processed, summary.matches_found, summary.review_required, summary.unmatched_count, processingTime, 'completed', now]],
+      );
+
+      // Non-destructive: previous runs/results are kept. Open exceptions from the
+      // previous run are marked superseded, while investigating/resolved ones stay.
+      await sql.execute(
+        "UPDATE exceptions SET status = 'superseded', updated_at = ? WHERE status = 'open'",
+        [now],
+      );
+
+      // Result rows (new run; old run rows are retained for history + manual decisions).
+      await insertMany(
+        sql,
+        'reconciliation_results',
+        [
+          'id', 'run_id', 'invoice_id', 'bank_transaction_id', 'payment_transaction_id', 'match_type',
+          'confidence_score', 'reference_similarity', 'amount_similarity', 'customer_similarity',
+          'date_similarity', 'description_similarity', 'status', 'ai_explanation', 'allocated_amount', 'is_manual',
+        ],
+        output.results.map((r) => [
+          uuidv4(), runId, r.invoice_id, r.bank_transaction_id, r.payment_transaction_id, r.match_type,
+          r.confidence_score, r.reference_similarity, r.amount_similarity, r.customer_similarity,
+          r.date_similarity, r.description_similarity, r.status, r.ai_explanation, r.allocated_amount, r.is_manual,
+        ]),
+      );
+
+      // Exceptions for this run.
+      await insertMany(
+        sql,
+        'exceptions',
+        ['id', 'type', 'priority', 'status', 'owner', 'amount', 'invoice_id', 'payment_id', 'bank_transaction_id', 'description', 'run_id'],
+        output.exceptions.map((e) => [
+          uuidv4(), e.type, e.priority, 'open', '', e.amount, e.invoice_id, e.payment_id, e.bank_transaction_id, e.description, runId,
+        ]),
+      );
+
+      // Apply the recomputed state to the source tables.
+      await bulkUpdate(
+        sql,
+        'invoices',
+        ['match_status', 'paid_amount', 'outstanding'],
+        'id',
+        output.invoiceUpdates.map((u) => [u.matchStatus, u.paidAmount, u.outstanding, u.invoiceId]),
+        { paid_amount: 'double precision', outstanding: 'double precision' },
+      );
+      await bulkUpdate(
+        sql,
+        'payment_transactions',
+        ['match_status'],
+        'id',
+        output.paymentUpdates.map((u) => [u.matchStatus, u.id]),
+      );
+      await bulkUpdate(
+        sql,
+        'bank_transactions',
+        ['match_status'],
+        'id',
+        output.bankUpdates.map((u) => [u.matchStatus, u.id]),
+      );
+    });
+
+    await logAudit({
+      userId: user.id,
+      userName: user.email,
+      action: 'RECONCILE_RUN',
+      recordType: 'reconciliation',
+      recordId: runId,
+      newValue:
+        `processed=${summary.records_processed} receipts=${summary.receipts_created} linked=${summary.receipts_linked} ` +
+        `allocations=${summary.allocations_count} approved=${summary.matches_found} review=${summary.review_required} ` +
+        `unmatched=${summary.unmatched_count} exceptions=${summary.exceptions_created} duplicates=${summary.duplicates_found}`,
+    });
 
     return NextResponse.json({
       success: true,
       run_id: runId,
       summary: {
-        records_processed: invoices.length,
-        matches_found: matchesFound,
-        review_required: reviewRequired,
-        unmatched: unmatchedCount,
-        total_results: results.length,
-        exceptions_created: exceptions.length,
+        records_processed: summary.records_processed,
+        matches_found: summary.matches_found,
+        review_required: summary.review_required,
+        unmatched: summary.unmatched_count,
+        total_results: summary.total_results,
+        exceptions_created: summary.exceptions_created,
         processing_time_ms: processingTime,
+        receipts_created: summary.receipts_created,
+        receipts_linked: summary.receipts_linked,
+        allocations_count: summary.allocations_count,
+        invoices_matched: summary.invoices_matched,
+        invoices_review: summary.invoices_review,
+        invoices_partial: summary.invoices_partial,
+        invoices_unmatched: summary.invoices_unmatched,
+        duplicates_found: summary.duplicates_found,
       },
     });
   } catch (error: unknown) {
@@ -325,18 +189,22 @@ export async function POST() {
 
 export async function GET(request: Request) {
   try {
-    const db = getDb();
+    const user = getSessionUser(request);
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
     const { searchParams } = new URL(request.url);
     const runId = searchParams.get('run_id');
     const status = searchParams.get('status') || '';
     const matchType = searchParams.get('match_type') || '';
-    const page = parseInt(searchParams.get('page') || '1');
-    const limit = parseInt(searchParams.get('limit') || '50');
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1'));
+    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit') || '50')));
     const offset = (page - 1) * limit;
 
     if (runId) {
-      const results = db.prepare(`
-        SELECT rr.*, 
+      const results = await query(
+        `SELECT rr.*,
           i.invoice_id, i.customer_name as inv_customer, i.total_amount as inv_amount, i.invoice_date as inv_date, i.reference_number as inv_ref,
           bt.transaction_id as bank_txn_id, bt.payer_name as bank_payer, bt.amount as bank_amount, bt.transaction_date as bank_date, bt.reference_number as bank_ref,
           pt.payment_id as pay_id, pt.customer_name as pay_customer, pt.amount as pay_amount, pt.payment_date as pay_date, pt.reference_number as pay_ref, pt.gateway as pay_gateway
@@ -345,16 +213,19 @@ export async function GET(request: Request) {
         LEFT JOIN bank_transactions bt ON rr.bank_transaction_id = bt.id
         LEFT JOIN payment_transactions pt ON rr.payment_transaction_id = pt.id
         WHERE rr.run_id = ?
-        ORDER BY rr.confidence_score DESC
-      `).all(runId);
+        ORDER BY rr.confidence_score DESC, rr.id`,
+        [runId],
+      );
       return NextResponse.json({ results });
     }
 
-    // Get latest run
-    const latestRun = db.prepare('SELECT * FROM reconciliation_runs ORDER BY created_at DESC LIMIT 1').get() as unknown as ReconciliationRun | undefined;
+    // Latest run (by creation time, then id for deterministic ties)
+    const latestRun = await queryOne<ReconciliationRun>(
+      'SELECT * FROM reconciliation_runs ORDER BY created_at DESC, id DESC LIMIT 1',
+    );
 
     let where = 'WHERE 1=1';
-    const params: unknown[] = [];
+    const params: (string | number)[] = [];
     if (latestRun) {
       where += ' AND rr.run_id = ?';
       params.push(latestRun.id);
@@ -368,9 +239,9 @@ export async function GET(request: Request) {
       params.push(matchType);
     }
 
-    const total = db.prepare(`SELECT COUNT(*) as count FROM reconciliation_results rr ${where}`).get(...params) as unknown as CountRow;
-    const results = db.prepare(`
-      SELECT rr.*, 
+    const total = await queryOne<{ count: number }>(`SELECT COUNT(*) as count FROM reconciliation_results rr ${where}`, params);
+    const results = await query(
+      `SELECT rr.*,
         i.invoice_id, i.customer_name as inv_customer, i.total_amount as inv_amount, i.invoice_date as inv_date, i.reference_number as inv_ref,
         bt.transaction_id as bank_txn_id, bt.payer_name as bank_payer, bt.amount as bank_amount, bt.transaction_date as bank_date, bt.reference_number as bank_ref,
         pt.payment_id as pay_id, pt.customer_name as pay_customer, pt.amount as pay_amount, pt.payment_date as pay_date, pt.reference_number as pay_ref, pt.gateway as pay_gateway
@@ -379,14 +250,19 @@ export async function GET(request: Request) {
       LEFT JOIN bank_transactions bt ON rr.bank_transaction_id = bt.id
       LEFT JOIN payment_transactions pt ON rr.payment_transaction_id = pt.id
       ${where}
-      ORDER BY rr.confidence_score DESC
-      LIMIT ? OFFSET ?
-    `).all(...params, limit, offset);
+      ORDER BY rr.confidence_score DESC, rr.id
+      LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
+    );
 
-    const runs = db.prepare('SELECT * FROM reconciliation_runs ORDER BY created_at DESC LIMIT 10').all();
+    const runs = await query(
+      'SELECT * FROM reconciliation_runs ORDER BY created_at DESC, id DESC LIMIT 10',
+    );
 
-    return NextResponse.json({ results, total: total.count, runs, latestRun, page, limit });
+    return NextResponse.json({ results, total: total?.count ?? 0, runs, latestRun, page, limit });
   } catch (error: unknown) {
     return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
 }
+
+export const maxDuration = 60;

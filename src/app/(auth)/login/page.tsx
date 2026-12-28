@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, FormEvent } from 'react';
+import { useEffect, useState, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { Layers, Mail, Lock } from 'lucide-react';
@@ -11,6 +11,16 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [needsSetup, setNeedsSetup] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/signup')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => { if (active) setNeedsSetup(Boolean(data?.needsSetup)); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -24,18 +34,20 @@ export default function LoginPage() {
         body: JSON.stringify({ email, password }),
       });
 
+      const data = await res.json().catch(() => ({}));
+
       if (!res.ok) {
-        setError('Invalid credentials. Please try again.');
+        setError(data.error || 'Invalid email or password.');
         setLoading(false);
         return;
       }
 
-      const data = await res.json();
       localStorage.setItem('user', JSON.stringify(data.user));
-      router.push('/dashboard');
-    } catch {
-      localStorage.setItem('user', JSON.stringify({ email, name: 'Admin User', role: 'Finance Manager' }));
-      router.push('/dashboard');
+      const next = new URLSearchParams(window.location.search).get('next') || '/dashboard';
+      router.push(next.startsWith('/') ? next : '/dashboard');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Something went wrong. Please try again.');
+      setLoading(false);
     }
   }
 
@@ -54,6 +66,16 @@ export default function LoginPage() {
           <h1 className="text-2xl font-bold text-gray-900 mb-1">Welcome back</h1>
           <p className="text-sm text-gray-500 mb-6">Sign in to your account</p>
 
+          {needsSetup && (
+            <div className="mb-4 p-3 bg-indigo-50 text-indigo-800 text-sm rounded-lg">
+              No administrator account exists yet.{' '}
+              <Link href="/signup" className="font-medium underline hover:text-indigo-600">
+                Create the first administrator account
+              </Link>
+              .
+            </div>
+          )}
+
           {error && (
             <div className="mb-4 p-3 bg-red-50 text-red-600 text-sm rounded-lg">
               {error}
@@ -70,7 +92,8 @@ export default function LoginPage() {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                  placeholder="admin@example.com"
+                  placeholder="you@company.com"
+                  autoComplete="email"
                   required
                 />
               </div>
@@ -86,6 +109,7 @@ export default function LoginPage() {
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
                   placeholder="Enter your password"
+                  autoComplete="current-password"
                   required
                 />
               </div>
@@ -101,15 +125,12 @@ export default function LoginPage() {
           </form>
 
           <p className="mt-4 text-center text-sm text-gray-500">
-            Don&apos;t have an account?{' '}
-            <Link href="/signup" className="text-indigo-600 font-medium hover:text-indigo-500">
-              Create Account
-            </Link>
+            Need an account? Ask an administrator to create one for you from Settings → Team.
           </p>
 
           <div className="mt-6 p-3 bg-gray-50 rounded-lg">
             <p className="text-xs text-gray-500 text-center">
-              Demo credentials: Use any email to sign in (demo mode)
+              Use the email and password you set when your account was created.
             </p>
           </div>
         </div>

@@ -4,18 +4,24 @@ import { useState, useEffect } from 'react';
 import { ScrollText } from 'lucide-react';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
+import Select from '@/components/ui/Select';
 import EmptyState from '@/components/ui/EmptyState';
 import type { AuditLog } from '@/lib/types';
+
+const ACTIONS = ['IMPORT', 'EDIT', 'DELETE', 'RECONCILE_RUN', 'APPROVE_MATCH', 'REJECT_MATCH', 'FLAG_MATCH', 'RESET'];
 
 export default function AuditLogsPage() {
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
+  const [action, setAction] = useState('');
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let active = true;
-    fetch(`/api/audit-logs?page=${page}&limit=30`)
+    const params = new URLSearchParams({ page: String(page), limit: '30' });
+    if (action) params.set('action', action);
+    fetch(`/api/audit-logs?${params}`)
       .then(r => r.json())
       .then((data) => {
         if (!active) return;
@@ -25,7 +31,7 @@ export default function AuditLogsPage() {
       .catch(() => { if (active) setLoading(false); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [page]);
+  }, [page, action]);
 
   const totalPages = Math.ceil(total / 30);
 
@@ -34,6 +40,15 @@ export default function AuditLogsPage() {
       <div>
         <h1 className="text-2xl font-bold text-gray-900">Audit Logs</h1>
         <p className="text-sm text-gray-500">Track all financial actions and changes</p>
+      </div>
+
+      <div className="flex items-center gap-3">
+        <div className="w-56">
+          <Select value={action} onChange={(e) => { setAction(e.target.value); setPage(1); }} options={[
+            { value: '', label: 'All Actions' },
+            ...ACTIONS.map(a => ({ value: a, label: a })),
+          ]} />
+        </div>
       </div>
 
       {logs.length === 0 && !loading ? (

@@ -1,30 +1,83 @@
 import { NextResponse } from 'next/server';
-import { getDb } from '@/database/connection';
-import { v4 as uuidv4 } from 'uuid';
+import { execute, query, queryOne } from '@/database/connection';
 import type { Exception, CountRow } from '@/lib/types';
 import { errorMessage } from '@/lib/api';
+import { getSessionUser, requireAdmin } from '@/lib/auth';
+import { logAudit } from '@/lib/audit';
+
+const VALID_STATUSES = new Set(['open', 'investigating', 'waiting', 'resolved', 'rejected']);
+
+interface ExceptionCounts {
+  open: number;
+  investigating: number;
+  waiting: number;
+  resolved: number;
+  rejected: number;
+  superseded: number;
+  high_priority: number;
+}
 
 export async function GET(request: Request) {
   try {
-    const db = getDb();
+    const user = getSessionUser(request);
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
     const { searchParams } = new URL(request.url);
     const type = searchParams.get('type') || '';
     const status = searchParams.get('status') || '';
     const priority = searchParams.get('priority') || '';
-    const page = parseInt(searchParams.get('page') || '1');
-    const limit = parseInt(searchParams.get('limit') || '50');
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1'));
+    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit') || '50')));
     const offset = (page - 1) * limit;
 
-    let where = 'WHERE 1=1';
-    const params: unknown[] = [];
+    // Exceptions superseded by a newer reconciliation run are hidden by default.
+    let where = "WHERE status <> 'superseded'";
+    const params: (string | number)[] = [];
     if (type) { where += ' AND type = ?'; params.push(type); }
     if (status) { where += ' AND status = ?'; params.push(status); }
     if (priority) { where += ' AND priority = ?'; params.push(priority); }
 
-    const total = db.prepare(`SELECT COUNT(*) as count FROM exceptions ${where}`).get(...params) as unknown as CountRow;
-    const exceptions = db.prepare(`SELECT * FROM exceptions ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(...params, limit, offset) as unknown as Exception[];
+    const total = await queryOne<CountRow>(`SELECT COUNT(*) as count FROM exceptions ${where}`, params);
+    const exceptions = await query<Exception>(
+      `SELECT * FROM exceptions ${where} ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, created_at DESC LIMIT ? OFFSET ?`,
+      [...params, limit, offset]
+    );
 
-    return NextResponse.json({ exceptions, total: total.count, page, limit });
+    // Counts for the summary cards, respecting the type/priority filter but not the status filter.
+    let countWhere = "WHERE status <> 'superseded'";
+    const countParams: (string | number)[] = [];
+    if (type) { countWhere += ' AND type = ?'; countParams.push(type); }
+    if (priority) { countWhere += ' AND priority = ?'; countParams.push(priority); }
+
+    const grouped = await query<{ status: string; count: number }>(
+      `SELECT status, COUNT(*) as count FROM exceptions ${countWhere} GROUP BY status`,
+      countParams
+    );
+    const highRow = await queryOne<CountRow>(
+      `SELECT COUNT(*) as count FROM exceptions ${countWhere} AND priority = 'high'`,
+      countParams
+    );
+
+    const counts: ExceptionCounts = {
+      open: 0,
+      investigating: 0,
+      waiting: 0,
+      resolved: 0,
+      rejected: 0,
+      superseded: 0,
+      high_priority: highRow?.count ?? 0,
+    };
+    for (const row of grouped) {
+      if (row.status === 'open') counts.open = row.count;
+      else if (row.status === 'investigating') counts.investigating = row.count;
+      else if (row.status === 'waiting') counts.waiting = row.count;
+      else if (row.status === 'resolved') counts.resolved = row.count;
+      else if (row.status === 'rejected') counts.rejected = row.count;
+    }
+
+    return NextResponse.json({ exceptions, total: total?.count ?? 0, page, limit, counts });
   } catch (error: unknown) {
     return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
@@ -32,21 +85,44 @@ export async function GET(request: Request) {
 
 export async function PUT(request: Request) {
   try {
-    const db = getDb();
-    const { id, status, owner } = (await request.json()) as { id: string; status?: string; owner?: string };
+    const auth = await requireAdmin(request);
+    if (auth instanceof NextResponse) return auth;
+    const user = auth.user;
+
+    const { id, status, owner } = (await request.json()) as { id?: string; status?: string; owner?: string };
+    if (!id) {
+      return NextResponse.json({ error: 'Missing exception id' }, { status: 400 });
+    }
+    if (status !== undefined && !VALID_STATUSES.has(status)) {
+      return NextResponse.json(
+        { error: `Invalid status. Use one of: ${[...VALID_STATUSES].join(', ')}` },
+        { status: 400 }
+      );
+    }
+
+    const existing = await queryOne<Exception>('SELECT * FROM exceptions WHERE id = ?', [id]);
+    if (!existing) {
+      return NextResponse.json({ error: 'Exception not found' }, { status: 404 });
+    }
 
     if (status) {
-      db.prepare('UPDATE exceptions SET status = ?, updated_at = datetime(\'now\') WHERE id = ?').run(status, id);
+      await execute("UPDATE exceptions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [status, id]);
     }
     if (owner !== undefined) {
-      db.prepare('UPDATE exceptions SET owner = ?, updated_at = datetime(\'now\') WHERE id = ?').run(owner, id);
+      await execute("UPDATE exceptions SET owner = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [owner.slice(0, 200), id]);
     }
 
-    db.prepare(`INSERT INTO audit_logs (id, user_id, user_name, action, record_type, record_id, old_value, new_value, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      uuidv4(), 'admin-001', 'Admin User', 'Updated Exception', 'exception', id, '', JSON.stringify({ status, owner }), new Date().toISOString()
-    );
+    await logAudit({
+      userId: user.id,
+      userName: user.email,
+      action: status ? 'UPDATE_EXCEPTION_STATUS' : 'UPDATE_EXCEPTION_OWNER',
+      recordType: 'exception',
+      recordId: id,
+      oldValue: status ? existing.status : existing.owner,
+      newValue: status ? status : (owner ?? ''),
+    });
 
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, status: status ?? existing.status });
   } catch (error: unknown) {
     return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }

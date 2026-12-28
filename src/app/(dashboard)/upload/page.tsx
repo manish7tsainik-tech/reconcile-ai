@@ -1,15 +1,17 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import { useDropzone } from 'react-dropzone';
-import { Upload, FileText, CheckCircle, AlertTriangle, ArrowRight, X, FileSpreadsheet } from 'lucide-react';
+import { FileText, CheckCircle, AlertTriangle, ArrowRight, X, FileSpreadsheet, Image as ImageIcon, CreditCard, RefreshCw } from 'lucide-react';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Select from '@/components/ui/Select';
 import { errorMessage } from '@/lib/api';
+import { AUTO_MAP, buildImportPayload, detectType, isCsv, isImage, isPdf, parseCSV, parseOcrText } from '@/lib/importer';
 
 type Step = 'upload' | 'preview' | 'mapping' | 'validate' | 'import';
+type FileType = 'invoices' | 'bank' | 'payments';
 
 interface UploadedFile {
   id: string;
@@ -17,9 +19,109 @@ interface UploadedFile {
   name: string;
   headers: string[];
   rows: Record<string, string>[];
-  type: 'invoices' | 'bank' | 'payments';
+  type: FileType;
   mapping: { source: string; target: string }[];
+  ocrError?: string;
 }
+
+const MAX_OCR_PAGES = 5;
+
+const ocrImageToText = async (blob: Blob): Promise<{ psm4: string; psm11: string | null }> => {
+  const { createWorker, PSM } = await import('tesseract.js');
+  // Use the OCR assets bundled in /public/ocr so PDF/image reading works offline
+  // without depending on third-party CDNs. The worker must be loaded from a
+  // same-origin URL (not a blob) so the core's .wasm and language files resolve
+  // relative to it.
+  const origin = window.location.origin;
+  const worker = await createWorker('eng', 1, {
+    workerPath: `${origin}/ocr/worker.min.js`,
+    workerBlobURL: false,
+    corePath: `${origin}/ocr`,
+    langPath: `${origin}/ocr`,
+    gzip: true,
+  });
+  try {
+    // PSM 4 (single column of variable-size text) reads bordered invoice tables
+    // reliably, where the default auto layout sometimes drops the totals table.
+    await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_COLUMN });
+    const first = await worker.recognize(blob);
+    let sparse: string | null = null;
+    const parsedFirst = parseOcrText(first.data.text);
+    if (!parsedFirst.row['total']) {
+      // Fallback: sparse-text mode picks up isolated amounts/tables.
+      try {
+        await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
+        const second = await worker.recognize(blob);
+        sparse = second.data.text;
+      } catch {
+        sparse = null;
+      }
+    }
+    return { psm4: first.data.text, psm11: sparse };
+  } finally {
+    await worker.terminate();
+  }
+};
+
+/** Pick whichever OCR pass produced the most usable invoice fields. */
+const parseBestOcr = (result: { psm4: string; psm11: string | null }) => {
+  const primary = parseOcrText(result.psm4);
+  if (primary.row['total'] || !result.psm11) return { text: result.psm4, parsed: primary };
+  const secondary = parseOcrText(result.psm11);
+  if (secondary.row['total']) return { text: result.psm11, parsed: secondary };
+  return { text: result.psm4, parsed: primary };
+};
+
+/**
+ * Extract invoice text per page from a PDF. Text-based PDFs return their combined
+ * text layer; scanned PDFs (no text layer) are rendered and OCR'd page by page, up
+ * to MAX_OCR_PAGES pages, so a multi-page scan yields one invoice row per page.
+ */
+const pdfToPageTexts = async (file: File): Promise<string[]> => {
+  const pdfjs = await import('pdfjs-dist');
+  pdfjs.GlobalWorkerOptions.workerSrc = '/ocr/pdf.worker.min.mjs';
+  const data = new Uint8Array(await file.arrayBuffer());
+  const doc = await pdfjs.getDocument({ data }).promise;
+  let text = '';
+  for (let p = 1; p <= Math.min(doc.numPages, 3); p++) {
+    const page = await doc.getPage(p);
+    const tc = await page.getTextContent();
+    text += tc.items.map((it) => ('str' in it ? it.str : '')).join(' ') + '\n';
+    if (text.trim().length > 80) break;
+  }
+  if (text.trim().length >= 20) return [text];
+
+  // No text layer → scanned PDF. OCR each page separately.
+  const pageCount = Math.min(doc.numPages, MAX_OCR_PAGES);
+  const pages: string[] = [];
+  for (let p = 1; p <= pageCount; p++) {
+    const page = await doc.getPage(p);
+    const viewport = page.getViewport({ scale: 2.5 });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.floor(viewport.width);
+    canvas.height = Math.floor(viewport.height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) { pages.push(''); continue; }
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvas, viewport }).promise;
+    const blob: Blob | null = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    pages.push(blob ? parseBestOcr(await ocrImageToText(blob)).text : '');
+  }
+  return pages;
+};
+
+const DropZoneBox = ({ dz, title, desc, icon, activeColor }: { dz: { getRootProps: () => unknown; getInputProps: () => unknown; isDragActive: boolean }; title: string; desc: ReactNode; icon: ReactNode; activeColor: string }) => {
+  const { getRootProps, getInputProps, isDragActive } = dz;
+  return (
+    <div {...(getRootProps() as object)} className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-colors ${isDragActive ? 'border-indigo-400 bg-indigo-50' : activeColor}`}>
+      <input {...(getInputProps() as object)} />
+      {icon}
+      <p className="text-base font-medium text-gray-700">{isDragActive ? 'Drop your files here' : title}</p>
+      <p className="text-xs text-gray-500 mt-1">{desc}</p>
+    </div>
+  );
+};
 
 export default function UploadPage() {
   const router = useRouter();
@@ -27,7 +129,7 @@ export default function UploadPage() {
   const [files, setFiles] = useState<UploadedFile[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [importing, setImporting] = useState(false);
-  const [importResults, setImportResults] = useState<{ name: string; type: string; count: number }[]>([]);
+  const [importResults, setImportResults] = useState<{ name: string; type: string; count: number; skipped: number }[]>([]);
   const [error, setError] = useState('');
 
   const TARGET_FIELDS: Record<string, { value: string; label: string }[]> = {
@@ -50,6 +152,8 @@ export default function UploadPage() {
       { value: 'reference_number', label: 'Reference Number' },
       { value: 'payer_name', label: 'Payer Name' },
       { value: 'amount', label: 'Amount' },
+      { value: 'debit_amount', label: 'Debit Amount' },
+      { value: 'credit_amount', label: 'Credit Amount' },
       { value: 'currency', label: 'Currency' },
       { value: 'transaction_type', label: 'Transaction Type' },
       { value: 'bank_account', label: 'Bank Account' },
@@ -69,109 +173,110 @@ export default function UploadPage() {
     ],
   };
 
-  const AUTO_MAP: Record<string, string> = {
-    'invoice_id': 'invoice_id', 'invoice number': 'invoice_id', 'inv_id': 'invoice_id', 'inv no': 'invoice_id',
-    'customer_name': 'customer_name', 'company': 'customer_name',
-    'invoice_date': 'invoice_date', 'date': 'invoice_date', 'inv_date': 'invoice_date',
-    'due_date': 'due_date', 'expiry': 'due_date',
-    'amount': 'invoice_amount', 'invoice_amount': 'invoice_amount', 'total': 'total_amount', 'total_amount': 'total_amount',
-    'tax': 'tax', 'gst': 'tax', 'vat': 'tax',
-    'currency': 'currency', 'curr': 'currency',
-    'reference_number': 'reference_number', 'ref': 'reference_number', 'ref_no': 'reference_number',
-    'status': 'status',
-    'transaction_id': 'transaction_id', 'txn_id': 'transaction_id', 'txn': 'transaction_id',
-    'transaction_date': 'transaction_date', 'txn_date': 'transaction_date',
-    'description': 'description', 'desc': 'description', 'narration': 'description',
-    'payer_name': 'payer_name', 'payer': 'payer_name', 'from': 'payer_name',
-    'transaction_type': 'transaction_type', 'type': 'transaction_type',
-    'bank_account': 'bank_account', 'account': 'bank_account',
-    'payment_id': 'payment_id', 'pay_id': 'payment_id',
-    'order_id': 'order_id',
-    'customer': 'customer_name',
-    'payment_date': 'payment_date', 'pay_date': 'payment_date',
-    'payment_method': 'payment_method', 'method': 'payment_method',
-    'gateway': 'gateway',
-    'gross': 'amount', 'credit': 'amount', 'debit': 'amount', 'value': 'amount',
-  };
+  const [reading, setReading] = useState<string[]>([]);
 
-  const parseCSV = (text: string): { headers: string[]; rows: Record<string, string>[] } => {
-    const lines = text.split(/\r?\n/).filter(l => l.trim());
-    if (lines.length === 0) return { headers: [], rows: [] };
-    const parseLine = (line: string): string[] => {
-      const out: string[] = [];
-      let cur = '';
-      let inQ = false;
-      for (let i = 0; i < line.length; i++) {
-        const c = line[i];
-        if (c === '"' && !inQ) { inQ = true; continue; }
-        if (c === '"' && inQ) {
-          if (line[i + 1] === '"') { cur += '"'; i++; continue; }
-          inQ = false; continue;
-        }
-        if (c === ',' && !inQ) { out.push(cur.trim()); cur = ''; continue; }
-        cur += c;
-      }
-      out.push(cur.trim());
-      return out;
-    };
-    const hdrs = parseLine(lines[0]);
-    const rows = lines.slice(1).map(line => {
-      const vals = parseLine(line);
-      const obj: Record<string, string> = {};
-      hdrs.forEach((h, i) => { obj[h] = vals[i] ?? ''; });
-      return obj;
-    });
-    return { headers: hdrs, rows };
-  };
-
-  const detectType = (headers: string[]): 'invoices' | 'payments' | 'bank' => {
-    const joined = headers.join(' ').toLowerCase();
-    if (joined.includes('invoice') || joined.includes('invoice_amount') || joined.includes('due_date')) return 'invoices';
-    if (joined.includes('payment_id') || joined.includes('payment_date') || joined.includes('gateway') || joined.includes('payment_method')) return 'payments';
-    return 'bank';
-  };
-
-  const onDrop = useCallback((acceptedFiles: File[]) => {
+  const onDrop = useCallback((acceptedFiles: File[], forcedType?: FileType) => {
+    if (acceptedFiles.length === 0) return;
     setError('');
-    const newFiles: UploadedFile[] = [];
-    const readers = acceptedFiles.map(f => new Promise<UploadedFile>((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const text = e.target?.result as string;
-        const { headers, rows } = parseCSV(text);
-        const type = detectType(headers);
+    setReading(acceptedFiles.map(f => f.name));
+    const readers = acceptedFiles.map(f => new Promise<UploadedFile>(async (resolve) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      try {
+        if (isCsv(f.name)) {
+          const text = await f.text().catch(() => '');
+          const { headers, rows } = parseCSV(text);
+          const type = forcedType || detectType(headers);
+          const autoMapping = headers.map(h => ({
+            source: h,
+            target: AUTO_MAP[h.toLowerCase().trim()] || '',
+          }));
+          resolve({ id, file: f, name: f.name, headers, rows, type, mapping: autoMapping });
+          return;
+        }
+
+        const pageTexts: string[] = [];
+        let ocrErr = '';
+        try {
+          if (isPdf(f.name)) {
+            pageTexts.push(...await pdfToPageTexts(f));
+          } else if (isImage(f.name)) {
+            pageTexts.push(parseBestOcr(await ocrImageToText(f)).text);
+          } else {
+            resolve({ id, file: f, name: f.name, headers: [], rows: [], type: 'invoices', mapping: [], ocrError: 'Unsupported file type. Use CSV for statements, or PDF/JPG/PNG for invoices.' });
+            return;
+          }
+        } catch (e) {
+          ocrErr = e instanceof Error ? e.message : String(e);
+        }
+
+        const nonEmptyPages = pageTexts.filter((t) => t.trim().length > 0);
+        if (nonEmptyPages.length === 0) {
+          resolve({ id, file: f, name: f.name, headers: [], rows: [], type: 'invoices', mapping: [], ocrError: ocrErr || 'No text could be extracted from this file.' });
+          return;
+        }
+
+        // Parse every page separately: a multi-page scanned PDF yields one invoice
+        // row per page that contains recognizable invoice fields.
+        const parsedPages = nonEmptyPages.map((t) => parseOcrText(t));
+        const headerOrder = ['invoice number', 'invoice date', 'due date', 'customer', 'amount', 'tax', 'total', 'currency'];
+        const headers = headerOrder.filter((h) => parsedPages.some((p) => p.headers.includes(h)));
+        const rows = parsedPages.filter((p) => p.headers.length > 0).map((p) => p.row);
+        if (rows.length === 0) {
+          const pageNote = nonEmptyPages.length > 1 ? ` (${nonEmptyPages.length} pages read)` : '';
+          resolve({ id, file: f, name: f.name, headers: [], rows: [], type: 'invoices', mapping: [], ocrError: ocrErr || `Text was read${pageNote}, but no invoice fields (number, date, amount) could be detected. Make sure the scan is clear and shows an invoice number and total.` });
+          return;
+        }
         const autoMapping = headers.map(h => ({
           source: h,
           target: AUTO_MAP[h.toLowerCase().trim()] || '',
         }));
-        resolve({
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          file: f,
-          name: f.name,
-          headers,
-          rows,
-          type,
-          mapping: autoMapping,
-        });
-      };
-      reader.onerror = () => resolve({ id: `${Date.now()}`, file: f, name: f.name, headers: [], rows: [], type: 'invoices', mapping: [] });
-      reader.readAsText(f);
+        // PDF/image invoices always upload as invoices, regardless of which dropzone was used.
+        resolve({ id, file: f, name: f.name, headers, rows, type: 'invoices', mapping: autoMapping });
+      } catch (e) {
+        resolve({ id, file: f, name: f.name, headers: [], rows: [], type: 'invoices', mapping: [], ocrError: e instanceof Error ? e.message : String(e) });
+      }
     }));
 
     Promise.all(readers).then(fs => {
+      setReading([]);
       const valid = fs.filter(f => f.headers.length > 0);
-      if (valid.length === 0) { setError('None of the files could be read. Please use CSV format.'); return; }
+      if (valid.length === 0) {
+        const failed = fs.find(f => f.ocrError);
+        if (failed) {
+          setError(`Could not read ${failed.name}: ${failed.ocrError}`);
+        } else if (acceptedFiles.length === 0) {
+          setError('No files were received by the uploader. Check the file dialog or drag-and-drop permissions.');
+        } else {
+          setError(`None of the files could be read. Received: ${acceptedFiles.map(f => `${f.name} (${f.type || 'no type'})`).join(', ') || 'none'}`);
+        }
+        return;
+      }
       setFiles(prev => [...prev, ...valid]);
-      setActiveIndex(0);
-      setStep('preview');
+      setError('');
     });
   }, []);
 
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop,
-    accept: { 'text/csv': ['.csv'] },
-    multiple: true,
-  });
+  const ACCEPT_STATEMENT = {
+    'text/csv': ['.csv'],
+    'application/vnd.ms-excel': ['.csv'],
+    'text/plain': ['.csv'],
+  };
+  const ACCEPT_INVOICE = {
+    'text/csv': ['.csv'],
+    'application/vnd.ms-excel': ['.csv'],
+    'text/plain': ['.csv'],
+    'application/pdf': ['.pdf'],
+    'image/jpeg': ['.jpg', '.jpeg'],
+    'image/png': ['.png'],
+  };
+  const onDropRejected = (rejections: { file: File }[]) => {
+    if (rejections.length > 0) {
+      setError(`Unsupported file${rejections.length > 1 ? 's' : ''}: ${rejections.map(r => r.file.name).join(', ')}. Use CSV for statements and CSV/PDF/JPG/PNG for invoices.`);
+    }
+  };
+  const dropInv = useDropzone({ onDrop: (f: File[]) => onDrop(f, 'invoices'), onDropRejected, accept: ACCEPT_INVOICE, multiple: true });
+  const dropBank = useDropzone({ onDrop: (f: File[]) => onDrop(f, 'bank'), onDropRejected, accept: ACCEPT_STATEMENT, multiple: true });
+  const dropPay = useDropzone({ onDrop: (f: File[]) => onDrop(f, 'payments'), onDropRejected, accept: ACCEPT_STATEMENT, multiple: true });
 
   const removeFile = (id: string) => {
     const next = files.filter(f => f.id !== id);
@@ -209,82 +314,14 @@ export default function UploadPage() {
     setFiles(prev => prev.map((f, i) => i === index ? { ...f, ...patch } : f));
   };
 
-  const buildPayload = (f: UploadedFile): { endpoint: string; payload: Record<string, unknown>[] } => {
-    const mappedRows = f.rows.map(row => {
-      const obj: Record<string, unknown> = {};
-      f.mapping.forEach(m => {
-        if (m.target && row[m.source] !== undefined) {
-          const val = row[m.source];
-          if ((m.target === 'amount' || m.target === 'invoice_amount' || m.target === 'total_amount' || m.target === 'tax') && typeof val === 'string') {
-            obj[m.target] = parseFloat(val.replace(/[^0-9.\-]/g, '')) || 0;
-          } else {
-            obj[m.target] = val;
-          }
-        }
-      });
-      return obj;
-    }).filter(row => Object.keys(row).length > 0);
-
-    const now = Date.now();
-    const suffix = () => `${now}-${Math.random().toString(36).slice(2, 6)}`;
-
-    if (f.type === 'invoices') {
-      return {
-        endpoint: '/api/invoices',
-        payload: mappedRows.map(r => ({
-          invoice_id: r.invoice_id || `INV-${suffix()}`,
-          customer_name: r.customer_name || 'Unknown',
-          invoice_date: r.invoice_date || new Date().toISOString().split('T')[0],
-          due_date: r.due_date || new Date().toISOString().split('T')[0],
-          invoice_amount: r.invoice_amount || 0,
-          tax: r.tax || 0,
-          total_amount: r.total_amount || r.invoice_amount || 0,
-          currency: r.currency || 'INR',
-          reference_number: r.reference_number || '',
-          status: r.status || 'pending',
-        })),
-      };
-    }
-    if (f.type === 'bank') {
-      return {
-        endpoint: '/api/bank-transactions',
-        payload: mappedRows.map(r => ({
-          transaction_id: r.transaction_id || `TXN-${suffix()}`,
-          transaction_date: r.transaction_date || new Date().toISOString().split('T')[0],
-          description: r.description || '',
-          reference_number: r.reference_number || '',
-          payer_name: r.payer_name || '',
-          amount: r.amount || 0,
-          currency: r.currency || 'INR',
-          transaction_type: r.transaction_type || 'credit',
-          bank_account: r.bank_account || 'primary',
-          status: r.status || 'completed',
-        })),
-      };
-    }
-    return {
-      endpoint: '/api/payment-transactions',
-      payload: mappedRows.map(r => ({
-        payment_id: r.payment_id || `PAY-${suffix()}`,
-        order_id: r.order_id || '',
-        transaction_id: r.transaction_id || `TXN-${suffix()}`,
-        customer_name: r.customer_name || 'Unknown',
-        payment_date: r.payment_date || new Date().toISOString().split('T')[0],
-        amount: r.amount || 0,
-        currency: r.currency || 'INR',
-        payment_method: r.payment_method || '',
-        gateway: r.gateway || '',
-        reference_number: r.reference_number || '',
-        status: r.status || 'completed',
-      })),
-    };
-  };
+  const buildPayload = (f: UploadedFile): { endpoint: string; payload: Record<string, unknown>[] } =>
+    buildImportPayload({ type: f.type, rows: f.rows, mapping: f.mapping });
 
   const importData = async () => {
     setImporting(true);
     setError('');
     try {
-      const results: { name: string; type: string; count: number }[] = [];
+      const results: { name: string; type: string; count: number; skipped: number }[] = [];
       for (const f of files) {
         const { endpoint, payload } = buildPayload(f);
         const res = await fetch(endpoint, {
@@ -294,7 +331,7 @@ export default function UploadPage() {
         });
         if (!res.ok) throw new Error(`Import failed for ${f.name}: ${res.status}`);
         const json = await res.json();
-        results.push({ name: f.name, type: f.type, count: json.imported ?? payload.length });
+        results.push({ name: f.name, type: f.type, count: json.imported ?? payload.length, skipped: json.skipped ?? 0 });
       }
       setImportResults(results);
       setStep('import');
@@ -317,7 +354,7 @@ export default function UploadPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-gray-900">Upload Data</h1>
-        <p className="text-sm text-gray-500">Upload invoice and payment files together, then reconcile them</p>
+        <p className="text-sm text-gray-500">Upload your invoice, accounting ledger (bank statement), and payment gateway statement together, then reconcile them</p>
       </div>
 
       {error && (
@@ -343,22 +380,43 @@ export default function UploadPage() {
       {/* Upload Step */}
       {step === 'upload' && (
         <>
-          <div {...getRootProps()} className={`border-2 border-dashed rounded-xl p-12 text-center cursor-pointer transition-colors ${isDragActive ? 'border-indigo-400 bg-indigo-50' : 'border-gray-300 hover:border-indigo-300'}`}>
-            <input {...getInputProps()} />
-            <Upload className="w-12 h-12 text-gray-400 mx-auto mb-4" />
-            <p className="text-lg font-medium text-gray-700">{isDragActive ? 'Drop your files here' : 'Drag & drop files here'}</p>
-            <p className="text-sm text-gray-500 mt-2">Drop MULTIPLE CSVs at once — e.g. one invoice file + one payment file. The type is detected automatically.</p>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <Card className="border-t-4 border-t-indigo-500" title="1 · Invoices">
+              <DropZoneBox dz={dropInv} title="Drop invoice CSVs or PDF/JPG/PNG documents" desc={<>Text PDFs and JPG/PNG invoices are auto-read (OCR) as one invoice row each. Multi-page scanned PDFs are OCR&apos;d page by page (up to {MAX_OCR_PAGES} pages), one row per invoice page.</>} icon={<FileText className="w-8 h-8 text-indigo-500 mx-auto mb-2" />} activeColor="border-gray-200 hover:border-indigo-300" />
+              <Button variant="ghost" size="sm" className="mt-3" onClick={() => downloadSample('invoices')}>Download invoice sample</Button>
+            </Card>
+            <Card className="border-t-4 border-t-blue-500" title="2 · Accounting Ledger (Bank Statement)">
+              <DropZoneBox dz={dropBank} title="Drop your bank statement CSV" desc="Credit/debit transactions from your bank — the ledger to match invoices against." icon={<FileSpreadsheet className="w-8 h-8 text-blue-500 mx-auto mb-2" />} activeColor="border-gray-200 hover:border-blue-300" />
+              <Button variant="ghost" size="sm" className="mt-3" onClick={() => downloadSample('bank')}>Download bank statement sample</Button>
+            </Card>
+            <Card className="border-t-4 border-t-emerald-500" title="3 · Payment Statement (Gateway)">
+              <DropZoneBox dz={dropPay} title="Drop your payment/gateway statement CSV" desc="Payment gateway settlements and settlements (Razorpay, Stripe, etc.)." icon={<CreditCard className="w-8 h-8 text-emerald-500 mx-auto mb-2" />} activeColor="border-gray-200 hover:border-emerald-300" />
+              <Button variant="ghost" size="sm" className="mt-3" onClick={() => downloadSample('payments')}>Download payment gateway sample</Button>
+            </Card>
           </div>
 
-          <Card>
-            <h3 className="text-sm font-medium text-gray-900 mb-3">Don&apos;t have files handy? Download sample templates</h3>
-            <div className="flex flex-wrap gap-2">
-              <Button variant="secondary" onClick={() => downloadSample('invoices')}>Sample Invoices CSV</Button>
-              <Button variant="secondary" onClick={() => downloadSample('payments')}>Sample Payments CSV</Button>
-              <Button variant="secondary" onClick={() => downloadSample('bank')}>Sample Bank CSV</Button>
+          {reading.length > 0 && (
+            <div className="flex items-center gap-2 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-sm text-indigo-700">
+              <RefreshCw className="w-4 h-4 flex-shrink-0 animate-spin" />
+              <span>Reading {reading.join(', ')}… {reading.some(n => !isCsv(n)) ? 'Running OCR on scanned pages, this can take a few seconds.' : ''}</span>
             </div>
-            <p className="text-xs text-gray-500 mt-3">Tip: Download the Invoice and Payment samples, then drop them both here together.</p>
+          )}
+
+          <Card title="How it works">
+            <p className="text-xs text-gray-500">Tip: Upload all three source documents for one period, then run reconciliation. Each CSV is auto-classified by its columns, but you can change a file&apos;s type (Invoice / Bank / Payment Gateway) on the next screen if needed.</p>
           </Card>
+
+          {files.length > 0 && (
+            <Card>
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-2 text-sm text-gray-600">
+                  <CheckCircle className="w-4 h-4 text-emerald-500" />
+                  <span><strong>{files.length}</strong> file{files.length > 1 ? 's' : ''} added{files.length > 1 ? ' — drop more if needed, then continue' : ''}</span>
+                </div>
+                <Button variant="primary" iconRight={<ArrowRight className="w-4 h-4" />} onClick={() => { setActiveIndex(0); setStep('preview'); }}>Preview Files</Button>
+              </div>
+            </Card>
+          )}
         </>
       )}
 
@@ -371,7 +429,7 @@ export default function UploadPage() {
             <div className="space-y-2">
               {files.map((f, i) => (
                 <div key={f.id} className={`flex items-center gap-3 p-3 rounded-lg border ${i === activeIndex ? 'border-indigo-300 bg-indigo-50' : 'border-gray-200'}`}>
-                  <FileSpreadsheet className="w-5 h-5 text-indigo-600 flex-shrink-0" />
+                  {isPdf(f.name) ? <FileText className="w-5 h-5 text-indigo-600 flex-shrink-0" /> : isImage(f.name) ? <ImageIcon className="w-5 h-5 text-indigo-600 flex-shrink-0" /> : <FileSpreadsheet className="w-5 h-5 text-indigo-600 flex-shrink-0" />}
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-medium text-gray-900 truncate">{f.name}</p>
                     <p className="text-xs text-gray-500">{f.rows.length} rows · {f.headers.length} columns</p>
@@ -477,7 +535,7 @@ export default function UploadPage() {
               <span>{totalRows} total records ready across {files.length} file(s)</span>
             </div>
             <div className="space-y-1">
-              {files.map((f, i) => (
+              {files.map((f) => (
                 <div key={f.id} className="flex items-center gap-2 text-gray-500 text-sm">
                   <FileText className="w-4 h-4" />
                   <span>{f.name} → {TYPE_LABEL[f.type]} ({f.rows.length} rows, {f.mapping.filter(m => m.target).length} columns mapped)</span>
@@ -498,12 +556,12 @@ export default function UploadPage() {
           <div className="text-center py-8">
             <CheckCircle className="w-16 h-16 text-emerald-500 mx-auto mb-4" />
             <h2 className="text-xl font-bold text-gray-900 mb-2">Import Complete!</h2>
-            <p className="text-gray-500 mb-4">{totalRows} records imported successfully.</p>
+            <p className="text-gray-500 mb-4">{totalRows} records imported.</p>
             <div className="max-w-md mx-auto space-y-2 text-left">
               {importResults.map((r, i) => (
                 <div key={i} className="flex items-center justify-between p-3 rounded-lg bg-gray-50 border border-gray-100 text-sm">
                   <span className="text-gray-700 truncate">{r.name}</span>
-                  <span className="text-gray-500 ml-2">{TYPE_LABEL[r.type]}: <strong>{r.count}</strong></span>
+                  <span className="text-gray-500 ml-2">{TYPE_LABEL[r.type]}: <strong>{r.count}</strong>{r.skipped > 0 && <span className="text-amber-600"> ({r.skipped} duplicate{ r.skipped === 1 ? '' : 's'} skipped)</span>}</span>
                 </div>
               ))}
             </div>

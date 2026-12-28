@@ -1,27 +1,37 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
-import { AlertTriangle, Search, Filter } from 'lucide-react';
+import { AlertTriangle } from 'lucide-react';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
-import Input from '@/components/ui/Input';
 import Select from '@/components/ui/Select';
 import StatusBadge from '@/components/ui/StatusBadge';
 import EmptyState from '@/components/ui/EmptyState';
 import type { Exception } from '@/lib/types';
-
-const fmt = (n: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0 }).format(n);
+import { useCurrency } from '@/components/providers/CurrencyProvider';
 
 const TYPE_LABELS: Record<string, string> = {
   unmatched_invoice: 'Unmatched Invoice',
   unmatched_payment: 'Unmatched Payment',
+  unmatched_bank_credit: 'Unmatched Bank Credit',
+  missing_bank_settlement: 'Missing Bank Settlement',
   partial_payment: 'Partial Payment',
   overpayment: 'Overpayment',
   duplicate_payment: 'Duplicate Payment',
+  duplicate_bank_credit: 'Duplicate Bank Credit',
   amount_mismatch: 'Amount Mismatch',
   reference_mismatch: 'Reference Mismatch',
   date_mismatch: 'Date Mismatch',
 };
+
+interface ExceptionCounts {
+  open: number;
+  investigating: number;
+  waiting: number;
+  resolved: number;
+  rejected: number;
+  high_priority: number;
+}
 
 const PRIORITY_COLORS: Record<string, string> = {
   high: 'bg-red-100 text-red-800',
@@ -30,8 +40,10 @@ const PRIORITY_COLORS: Record<string, string> = {
 };
 
 export default function ExceptionsPage() {
+  const { format: fmt } = useCurrency();
   const [exceptions, setExceptions] = useState<Exception[]>([]);
   const [total, setTotal] = useState(0);
+  const [counts, setCounts] = useState<ExceptionCounts>({ open: 0, investigating: 0, waiting: 0, resolved: 0, rejected: 0, high_priority: 0 });
   const [page, setPage] = useState(1);
   const [typeFilter, setTypeFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
@@ -54,15 +66,17 @@ export default function ExceptionsPage() {
         if (!active) return;
         setExceptions(data.exceptions || []);
         setTotal(data.total || 0);
+        if (data.counts) setCounts(data.counts);
       })
       .catch((e) => { if (active) console.error(e); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [fetchData]);
 
-  const applyData = (data: { exceptions: Exception[]; total: number }) => {
+  const applyData = (data: { exceptions: Exception[]; total: number; counts?: ExceptionCounts }) => {
     setExceptions(data.exceptions || []);
     setTotal(data.total || 0);
+    if (data.counts) setCounts(data.counts);
     setLoading(false);
   };
 
@@ -73,10 +87,10 @@ export default function ExceptionsPage() {
 
   const totalPages = Math.ceil(total / 20);
 
-  // Summary counts
-  const openCount = exceptions.filter((e: Exception) => e.status === 'open').length;
-  const investigatingCount = exceptions.filter((e: Exception) => e.status === 'investigating').length;
-  const highPriority = exceptions.filter((e: Exception) => e.priority === 'high').length;
+  // Summary counts come from the whole filtered set, not just the current page.
+  const openCount = counts.open;
+  const investigatingCount = counts.investigating;
+  const highPriority = counts.high_priority;
 
   return (
     <div className="space-y-6">
@@ -105,6 +119,7 @@ export default function ExceptionsPage() {
           { value: 'waiting', label: 'Waiting' },
           { value: 'resolved', label: 'Resolved' },
           { value: 'rejected', label: 'Rejected' },
+          { value: 'superseded', label: 'Superseded (old runs)' },
         ]} />
         <Select value={priorityFilter} onChange={(e) => { setPriorityFilter(e.target.value); setPage(1); }} options={[
           { value: '', label: 'All Priorities' },
@@ -153,7 +168,13 @@ export default function ExceptionsPage() {
                           </>
                         )}
                         {exc.status === 'investigating' && (
-                          <Button variant="ghost" size="sm" onClick={() => updateException(exc.id, 'resolved')}>Resolve</Button>
+                          <>
+                            <Button variant="ghost" size="sm" onClick={() => updateException(exc.id, 'resolved')}>Resolve</Button>
+                            <Button variant="ghost" size="sm" onClick={() => updateException(exc.id, 'waiting')}>Wait</Button>
+                          </>
+                        )}
+                        {(exc.status === 'waiting' || exc.status === 'resolved' || exc.status === 'rejected') && (
+                          <Button variant="ghost" size="sm" onClick={() => updateException(exc.id, 'open')}>Reopen</Button>
                         )}
                       </div>
                     </td>

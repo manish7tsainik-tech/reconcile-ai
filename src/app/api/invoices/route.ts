@@ -1,11 +1,18 @@
 import { NextResponse } from 'next/server';
-import { getDb } from '@/database/connection';
+import { insertMany, query, queryOne, transaction } from '@/database/connection';
 import type { Invoice, InvoiceInput, CountRow } from '@/lib/types';
 import { errorMessage } from '@/lib/api';
+import { getSessionUser, requireAdmin } from '@/lib/auth';
+import { filterExisting } from '@/lib/dedup';
+import { logAudit } from '@/lib/audit';
 
 export async function GET(request: Request) {
   try {
-    const db = getDb();
+    const user = getSessionUser(request);
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
     const { searchParams } = new URL(request.url);
     const search = searchParams.get('search') || '';
     const status = searchParams.get('status') || '';
@@ -15,7 +22,7 @@ export async function GET(request: Request) {
     const offset = (page - 1) * limit;
 
     let where = 'WHERE 1=1';
-    const params: unknown[] = [];
+    const params: (string | number)[] = [];
 
     if (search) {
       where += ` AND (invoice_id LIKE ? OR customer_name LIKE ? OR reference_number LIKE ?)`;
@@ -30,10 +37,13 @@ export async function GET(request: Request) {
       params.push(matchStatus);
     }
 
-    const total = db.prepare(`SELECT COUNT(*) as count FROM invoices ${where}`).get(...params) as unknown as CountRow;
-    const invoices = db.prepare(`SELECT * FROM invoices ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(...params, limit, offset) as unknown as Invoice[];
+    const total = await queryOne<CountRow>(`SELECT COUNT(*) as count FROM invoices ${where}`, params);
+    const invoices = await query<Invoice>(
+      `SELECT * FROM invoices ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      [...params, limit, offset]
+    );
 
-    return NextResponse.json({ invoices, total: total.count, page, limit });
+    return NextResponse.json({ invoices, total: total?.count ?? 0, page, limit });
   } catch (error: unknown) {
     return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
@@ -41,35 +51,55 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const db = getDb();
+    const auth = await requireAdmin(request);
+    if (auth instanceof NextResponse) return auth;
+    const user = auth.user;
+
     const { invoices } = (await request.json()) as { invoices: InvoiceInput[] };
     const { v4: uuidv4 } = await import('uuid');
 
-    const insert = db.prepare(`
-      INSERT INTO invoices (id, invoice_id, customer_name, invoice_date, due_date, invoice_amount, tax, total_amount, currency, reference_number, status, match_status, paid_amount, outstanding, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-    `);
+    const keyed = invoices.filter((inv) => !!inv.invoice_id);
+    const keyless = invoices.filter((inv) => !inv.invoice_id);
+    const { toInsert } = await filterExisting('invoices', 'invoice_id', keyed.map((inv) => inv.invoice_id));
+    const toInsertSet = new Set(toInsert);
+    const finalInvoices = [...keyless, ...keyed.filter((inv) => toInsertSet.has(inv.invoice_id))];
+    const skipped = invoices.length - finalInvoices.length;
 
-    let count = 0;
-    const insertMany = db.transaction((items: InvoiceInput[]) => {
-      for (const inv of items) {
-        const amount = Number(inv.invoice_amount) || 0;
-        const tax = Number(inv.tax) || 0;
-        const paid = Number(inv.paid_amount) || 0;
-        const totalAmount = Number(inv.total_amount) || amount + tax;
-        insert.run(
-          inv.id || uuidv4(), inv.invoice_id, inv.customer_name, inv.invoice_date,
-          inv.due_date, amount, tax, totalAmount,
-          inv.currency || 'INR', inv.reference_number || '', inv.status || 'pending',
-          'unmatched', paid, totalAmount - paid
-        );
-        count++;
-      }
+    const rows: unknown[][] = finalInvoices.map((inv) => {
+      const amount = Number(inv.invoice_amount) || 0;
+      const tax = Number(inv.tax) || 0;
+      const paid = Number(inv.paid_amount) || 0;
+      const totalAmount = Number(inv.total_amount) || amount + tax;
+      return [
+        inv.id || uuidv4(), inv.invoice_id ?? null, inv.customer_name ?? null, inv.invoice_date ?? null,
+        inv.due_date ?? null, amount, tax, totalAmount,
+        inv.currency || 'INR', inv.reference_number || '', inv.status || 'pending',
+        'unmatched', paid, totalAmount - paid,
+      ];
     });
-    insertMany(invoices);
 
-    return NextResponse.json({ success: true, imported: count });
+    await transaction(async (sql) => {
+      await insertMany(
+        sql,
+        'invoices',
+        ['id', 'invoice_id', 'customer_name', 'invoice_date', 'due_date', 'invoice_amount', 'tax', 'total_amount', 'currency', 'reference_number', 'status', 'match_status', 'paid_amount', 'outstanding'],
+        rows
+      );
+    });
+
+    await logAudit({
+      userId: user.id,
+      userName: user.email,
+      action: 'IMPORT',
+      recordType: 'invoice',
+      recordId: 'batch',
+      newValue: `${finalInvoices.length} imported, ${skipped} duplicate(s) skipped`,
+    });
+
+    return NextResponse.json({ success: true, imported: finalInvoices.length, skipped });
   } catch (error: unknown) {
     return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
 }
+
+export const maxDuration = 60;

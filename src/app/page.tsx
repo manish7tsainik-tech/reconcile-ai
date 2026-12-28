@@ -9,7 +9,6 @@ import {
   ScrollText,
   Building,
   ArrowRight,
-  Zap,
   AlertTriangle,
   Eye,
   BarChart,

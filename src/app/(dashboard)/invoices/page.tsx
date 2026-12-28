@@ -1,7 +1,8 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
-import { FileText, Upload, Plus, Search, Download, Eye, Trash2, Edit } from 'lucide-react';
+import { Suspense, useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { FileText, Plus, Search, Download, Trash2, Edit } from 'lucide-react';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
@@ -10,19 +11,22 @@ import StatusBadge from '@/components/ui/StatusBadge';
 import EmptyState from '@/components/ui/EmptyState';
 import Modal from '@/components/ui/Modal';
 import type { Invoice } from '@/lib/types';
+import { downloadCsv } from '@/lib/csv';
+import { useCurrency } from '@/components/providers/CurrencyProvider';
 
-const fmt = (n: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0 }).format(n);
-
-export default function InvoicesPage() {
+function InvoicesView({ initialSearch }: { initialSearch: string }) {
+  const { format: fmt } = useCurrency();
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch);
   const [status, setStatus] = useState('');
   const [matchStatus, setMatchStatus] = useState('');
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
   const [newInv, setNewInv] = useState({ invoice_id: '', customer_name: '', invoice_date: '', due_date: '', invoice_amount: '', tax: '', currency: 'INR', reference_number: '' });
+  const [editInv, setEditInv] = useState<Invoice | null>(null);
+  const [editForm, setEditForm] = useState({ customer_name: '', invoice_date: '', due_date: '', invoice_amount: '', tax: '', total_amount: '', status: '', reference_number: '' });
 
   const fetchInvoices = useCallback(async () => {
     const params = new URLSearchParams({ page: String(page), limit: '20' });
@@ -67,6 +71,55 @@ export default function InvoicesPage() {
 
   const totalPages = Math.ceil(total / 20);
 
+  const exportInvoices = () => {
+    downloadCsv('invoices.csv', invoices.map(i => ({
+      'Invoice ID': i.invoice_id,
+      'Customer': i.customer_name,
+      'Date': i.invoice_date,
+      'Due Date': i.due_date,
+      'Amount': i.total_amount,
+      'Paid': i.paid_amount,
+      'Outstanding': i.outstanding,
+      'Status': i.status,
+      'Match Status': i.match_status,
+    })));
+  };
+
+  const removeInvoice = async (inv: Invoice) => {
+    if (!window.confirm(`Delete invoice ${inv.invoice_id}? This cannot be undone.`)) return;
+    await fetch(`/api/invoices/${inv.id}`, { method: 'DELETE' });
+    applyData(await fetchInvoices());
+  };
+
+  const openEdit = (inv: Invoice) => {
+    setEditForm({
+      customer_name: inv.customer_name, invoice_date: inv.invoice_date || '', due_date: inv.due_date || '',
+      invoice_amount: String(inv.invoice_amount), tax: String(inv.tax), total_amount: String(inv.total_amount),
+      status: inv.status, reference_number: inv.reference_number || '',
+    });
+    setEditInv(inv);
+  };
+
+  const saveEdit = async () => {
+    if (!editInv) return;
+    await fetch(`/api/invoices/${editInv.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_name: editForm.customer_name,
+        invoice_date: editForm.invoice_date,
+        due_date: editForm.due_date,
+        invoice_amount: parseFloat(editForm.invoice_amount) || 0,
+        tax: parseFloat(editForm.tax) || 0,
+        total_amount: parseFloat(editForm.total_amount) || 0,
+        status: editForm.status,
+        reference_number: editForm.reference_number,
+      }),
+    });
+    setEditInv(null);
+    applyData(await fetchInvoices());
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -75,7 +128,7 @@ export default function InvoicesPage() {
           <p className="text-sm text-gray-500">{total} total invoices</p>
         </div>
         <div className="flex gap-2">
-          <Button variant="secondary" size="sm" icon={<Download className="w-4 h-4" />}>Export</Button>
+          <Button variant="secondary" size="sm" icon={<Download className="w-4 h-4" />} onClick={exportInvoices}>Export</Button>
           <Button variant="primary" size="sm" icon={<Plus className="w-4 h-4" />} onClick={() => setShowAdd(true)}>Add Invoice</Button>
         </div>
       </div>
@@ -94,9 +147,9 @@ export default function InvoicesPage() {
         <Select value={matchStatus} onChange={(e) => { setMatchStatus(e.target.value); setPage(1); }} options={[
           { value: '', label: 'All Match Status' },
           { value: 'matched', label: 'Matched' },
+          { value: 'review', label: 'In Review' },
           { value: 'unmatched', label: 'Unmatched' },
           { value: 'partial', label: 'Partial' },
-          { value: 'duplicate', label: 'Duplicate' },
         ]} />
       </div>
 
@@ -141,9 +194,8 @@ export default function InvoicesPage() {
                       <td className="py-3 px-4 text-center"><StatusBadge status={inv.match_status} /></td>
                       <td className="py-3 px-4 text-center">
                         <div className="flex gap-1 justify-center">
-                          <button className="p-1 hover:bg-gray-100 rounded"><Eye className="w-4 h-4 text-gray-500" /></button>
-                          <button className="p-1 hover:bg-gray-100 rounded"><Edit className="w-4 h-4 text-gray-500" /></button>
-                          <button className="p-1 hover:bg-red-50 rounded"><Trash2 className="w-4 h-4 text-red-400" /></button>
+                          <button className="p-1 hover:bg-gray-100 rounded" onClick={() => openEdit(inv)} title="Edit"><Edit className="w-4 h-4 text-gray-500" /></button>
+                          <button className="p-1 hover:bg-red-50 rounded" onClick={() => removeInvoice(inv)} title="Delete"><Trash2 className="w-4 h-4 text-red-400" /></button>
                         </div>
                       </td>
                     </tr>
@@ -181,6 +233,43 @@ export default function InvoicesPage() {
           </div>
         </div>
       </Modal>
+
+      <Modal isOpen={!!editInv} onClose={() => setEditInv(null)} title={`Edit Invoice ${editInv?.invoice_id ?? ''}`}>
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-4">
+            <Input label="Customer Name" value={editForm.customer_name} onChange={(e) => setEditForm({ ...editForm, customer_name: e.target.value })} />
+            <Input label="Invoice Date" type="date" value={editForm.invoice_date} onChange={(e) => setEditForm({ ...editForm, invoice_date: e.target.value })} />
+            <Input label="Due Date" type="date" value={editForm.due_date} onChange={(e) => setEditForm({ ...editForm, due_date: e.target.value })} />
+            <Input label="Amount" type="number" value={editForm.invoice_amount} onChange={(e) => setEditForm({ ...editForm, invoice_amount: e.target.value })} />
+            <Input label="Tax" type="number" value={editForm.tax} onChange={(e) => setEditForm({ ...editForm, tax: e.target.value })} />
+            <Input label="Total Amount" type="number" value={editForm.total_amount} onChange={(e) => setEditForm({ ...editForm, total_amount: e.target.value })} />
+            <Select label="Status" value={editForm.status} onChange={(e) => setEditForm({ ...editForm, status: e.target.value })} options={[
+              { value: 'pending', label: 'Pending' },
+              { value: 'paid', label: 'Paid' },
+              { value: 'overdue', label: 'Overdue' },
+              { value: 'cancelled', label: 'Cancelled' },
+            ]} />
+            <Input label="Reference" value={editForm.reference_number} onChange={(e) => setEditForm({ ...editForm, reference_number: e.target.value })} />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="ghost" onClick={() => setEditInv(null)}>Cancel</Button>
+            <Button variant="primary" onClick={saveEdit}>Save Changes</Button>
+          </div>
+        </div>
+      </Modal>
     </div>
+  );
+}
+
+function InvoicesPageInner() {
+  const initialSearch = useSearchParams().get('search') || '';
+  return <InvoicesView key={initialSearch} initialSearch={initialSearch} />;
+}
+
+export default function InvoicesPage() {
+  return (
+    <Suspense fallback={<div className="p-6 text-sm text-gray-500">Loading…</div>}>
+      <InvoicesPageInner />
+    </Suspense>
   );
 }

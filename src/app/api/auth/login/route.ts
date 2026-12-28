@@ -1,23 +1,24 @@
 import { NextResponse } from 'next/server';
-import { getDb } from '@/database/connection';
-import { v4 as uuidv4 } from 'uuid';
+import { queryOne } from '@/database/connection';
 import type { User } from '@/lib/types';
 import { errorMessage } from '@/lib/api';
+import { verifyPassword, setSessionCookie } from '@/lib/auth';
 
 export async function POST(request: Request) {
   try {
-    const db = getDb();
-    const { email } = (await request.json()) as { email: string; password: string };
+    const { email, password } = (await request.json()) as { email?: string; password?: string };
+    if (!email || !password) {
+      return NextResponse.json({ error: 'Email and password are required' }, { status: 400 });
+    }
 
-    let user = db.prepare('SELECT * FROM users WHERE email = ?').get(email) as User | undefined;
+    const user = await queryOne<User>('SELECT * FROM users WHERE lower(email) = lower(?)', [email.trim()]);
+    // Use one generic message for unknown email and wrong password so the endpoint
+    // does not reveal which accounts exist.
+    const invalid = NextResponse.json({ error: 'Invalid email or password' }, { status: 401 });
+    if (!user) return invalid;
 
-    if (!user) {
-      // Auto-create user for demo
-      const id = uuidv4();
-      db.prepare('INSERT INTO users (id, email, name, password_hash, role) VALUES (?, ?, ?, ?, ?)').run(
-        id, email, email.split('@')[0], 'demo-hash', 'admin'
-      );
-      user = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as unknown as User;
+    if (!verifyPassword(password, user.password_hash)) {
+      return invalid;
     }
 
     const safeUser = {
@@ -27,7 +28,9 @@ export async function POST(request: Request) {
       role: user.role,
       created_at: user.created_at,
     };
-    return NextResponse.json({ user: safeUser, token: 'demo-token-' + user.id });
+
+    const res = NextResponse.json({ user: safeUser });
+    return setSessionCookie(res, { id: user.id, email: user.email, role: user.role });
   } catch (error: unknown) {
     return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }

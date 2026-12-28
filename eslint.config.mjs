@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Vendored OCR/PDF worker assets copied from node_modules (not app code).
+    "public/ocr/**",
   ]),
 ]);
 

@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { Brain, Send, Sparkles, AlertTriangle, TrendingUp, DollarSign, Search as SearchIcon } from 'lucide-react';
+import { Brain, Send, Sparkles } from 'lucide-react';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';

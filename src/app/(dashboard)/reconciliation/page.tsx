@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
-import { GitMerge, Play, RefreshCw, CheckCircle, XCircle, AlertTriangle, Eye, ChevronRight, Clock, Zap } from 'lucide-react';
+import { GitMerge, Play, RefreshCw, CheckCircle, XCircle, AlertTriangle, ChevronRight, Zap } from 'lucide-react';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import StatusBadge from '@/components/ui/StatusBadge';
@@ -9,12 +9,12 @@ import ConfidenceScore from '@/components/ui/ConfidenceScore';
 import EmptyState from '@/components/ui/EmptyState';
 import Select from '@/components/ui/Select';
 import type { ReconciliationRun, ReconciliationResultRow } from '@/lib/types';
-
-const fmt = (n: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0 }).format(n);
+import { useCurrency } from '@/components/providers/CurrencyProvider';
 
 export default function ReconciliationPage() {
+  const { format: fmt } = useCurrency();
   const [results, setResults] = useState<ReconciliationResultRow[]>([]);
-  const [runs, setRuns] = useState<ReconciliationRun[]>([]);
+  const [, setRuns] = useState<ReconciliationRun[]>([]);
   const [latestRun, setLatestRun] = useState<ReconciliationRun | null>(null);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
@@ -24,6 +24,9 @@ export default function ReconciliationPage() {
   const [typeFilter, setTypeFilter] = useState('');
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
+  const [error, setError] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
 
   const fetchData = useCallback(async () => {
     const params = new URLSearchParams({ page: String(page), limit: '30' });
@@ -42,6 +45,7 @@ export default function ReconciliationPage() {
         setRuns(data.runs || []);
         setLatestRun(data.latestRun || null);
         setTotal(data.total || 0);
+        setSelectedIds(new Set());
       })
       .catch((e) => { if (active) console.error(e); })
       .finally(() => { if (active) setLoading(false); });
@@ -53,13 +57,15 @@ export default function ReconciliationPage() {
     setRuns(data.runs || []);
     setLatestRun(data.latestRun || null);
     setTotal(data.total || 0);
+    setSelectedIds(new Set());
     setLoading(false);
   };
 
   const runReconciliation = async () => {
     setRunning(true);
     setProgress(0);
-    // Simulate progress
+    setError('');
+    // Simulate progress until the server responds
     const interval = setInterval(() => {
       setProgress(p => Math.min(p + Math.random() * 15, 95));
     }, 300);
@@ -68,27 +74,97 @@ export default function ReconciliationPage() {
       const res = await fetch('/api/reconciliation', { method: 'POST' });
       const data = await res.json();
       clearInterval(interval);
+      if (!res.ok) {
+        setError(data.error || `Reconciliation failed (${res.status})`);
+        setRunning(false);
+        return;
+      }
       setProgress(100);
-      await new Promise(r => setTimeout(r, 500));
+      await new Promise(r => setTimeout(r, 300));
+      setPage(1);
       applyData(await fetchData());
     } catch (e) {
       clearInterval(interval);
-      console.error(e);
+      setError(e instanceof Error ? e.message : 'Reconciliation failed. Please try again.');
     }
     setRunning(false);
   };
 
   const handleAction = async (resultId: string, action: string) => {
+    setError('');
     try {
-      await fetch('/api/reconciliation/action', {
+      const res = await fetch('/api/reconciliation/action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ result_id: resultId, action }),
       });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || `Could not update the match (${res.status})`);
+        return;
+      }
       setSelectedResult(null);
       applyData(await fetchData());
-    } catch (e) { console.error(e); }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not update the match.');
+    }
   };
+
+  const isActionable = (r: ReconciliationResultRow) =>
+    r.match_type === 'duplicate' ||
+    (!!r.invoice_id && (!!r.payment_transaction_id || !!r.bank_transaction_id));
+
+  const selectedRows = results.filter((r) => selectedIds.has(r.id));
+  const bulkTargets = (action: string) =>
+    action === 'approve'
+      ? selectedRows.filter((r) => isActionable(r) && r.match_type !== 'duplicate').map((r) => r.id)
+      : selectedRows.filter(isActionable).map((r) => r.id);
+
+  const toggleSelected = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    const actionable = results.filter(isActionable).map((r) => r.id);
+    setSelectedIds((prev) => (actionable.length > 0 && actionable.every((id) => prev.has(id)) ? new Set() : new Set(actionable)));
+  };
+
+  const handleBulkAction = async (action: string) => {
+    const ids = bulkTargets(action);
+    if (ids.length === 0) {
+      setError(action === 'approve' ? 'Select at least one proposed match to approve.' : 'Select at least one match to reject.');
+      return;
+    }
+    setBulkBusy(true);
+    setError('');
+    try {
+      const res = await fetch('/api/reconciliation/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ result_ids: ids, action }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || `Could not update the selected matches (${res.status})`);
+        return;
+      }
+      setSelectedResult(null);
+      applyData(await fetchData());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not update the selected matches.');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const allActionableSelected = (() => {
+    const actionable = results.filter(isActionable);
+    return actionable.length > 0 && actionable.every((r) => selectedIds.has(r.id));
+  })();
 
   const totalPages = Math.ceil(total / 30);
 
@@ -103,6 +179,13 @@ export default function ReconciliationPage() {
           {running ? 'Running...' : 'Run Reconciliation'}
         </Button>
       </div>
+
+      {error && (
+        <div className="flex items-center gap-2 p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
+          <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
 
       {/* Progress Bar */}
       {running && (
@@ -125,7 +208,7 @@ export default function ReconciliationPage() {
           <Card><div className="text-center"><p className="text-2xl font-bold text-gray-900">{latestRun.records_processed}</p><p className="text-xs text-gray-500">Processed</p></div></Card>
           <Card><div className="text-center"><p className="text-2xl font-bold text-emerald-600">{latestRun.matches_found}</p><p className="text-xs text-gray-500">Matched</p></div></Card>
           <Card><div className="text-center"><p className="text-2xl font-bold text-amber-600">{latestRun.review_required}</p><p className="text-xs text-gray-500">Review Required</p></div></Card>
-          <Card><div className="text-center"><p className="text-2xl font-bold text-red-600">{latestRun.unmatched_count}</p><p className="text-xs text-gray-500">Unmatched</p></div></Card>
+          <Card><div className="text-center" title="Unmatched invoices plus unmatched payments/bank credits"><p className="text-2xl font-bold text-red-600">{latestRun.unmatched_count}</p><p className="text-xs text-gray-500">Unmatched (invoices + receipts)</p></div></Card>
           <Card><div className="text-center"><p className="text-2xl font-bold text-gray-600">{latestRun.processing_time_ms}ms</p><p className="text-xs text-gray-500">Processing Time</p></div></Card>
         </div>
       )}
@@ -146,10 +229,20 @@ export default function ReconciliationPage() {
           { value: 'partial', label: 'Partial Match' },
           { value: 'unmatched', label: 'Unmatched' },
           { value: 'overpayment', label: 'Overpayment' },
-          { value: 'underpayment', label: 'Underpayment' },
           { value: 'duplicate', label: 'Duplicate' },
         ]} />
       </div>
+
+      {/* Bulk actions */}
+      {selectedIds.size > 0 && (
+        <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-sm">
+          <span className="text-indigo-800 font-medium">{selectedIds.size} selected</span>
+          <Button variant="success" size="sm" icon={<CheckCircle className="w-4 h-4" />} onClick={() => handleBulkAction('approve')} loading={bulkBusy} disabled={bulkBusy}>Approve selected</Button>
+          <Button variant="danger" size="sm" icon={<XCircle className="w-4 h-4" />} onClick={() => handleBulkAction('reject')} loading={bulkBusy} disabled={bulkBusy}>Reject / dismiss selected</Button>
+          <Button variant="ghost" size="sm" onClick={() => setSelectedIds(new Set())} disabled={bulkBusy}>Clear selection</Button>
+          <span className="text-xs text-indigo-700/80 ml-auto">Bulk actions only affect proposed matches and duplicates; unmatched rows are skipped.</span>
+        </div>
+      )}
 
       {/* Results Table */}
       {results.length === 0 && !loading ? (
@@ -162,11 +255,18 @@ export default function ReconciliationPage() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-gray-100">
+                      <th className="py-3 px-3 w-8">
+                        <input
+                          type="checkbox"
+                          aria-label="Select all actionable rows on this page"
+                          checked={allActionableSelected}
+                          onChange={toggleSelectAll}
+                        />
+                      </th>
                       <th className="text-left py-3 px-3 font-medium text-gray-600">Invoice</th>
-                      <th className="text-left py-3 px-3 font-medium text-gray-600">Payment/Bank</th>
+                      <th className="text-left py-3 px-3 font-medium text-gray-600">Receipt (Payment / Bank)</th>
                       <th className="text-right py-3 px-3 font-medium text-gray-600">Inv. Amount</th>
-                      <th className="text-right py-3 px-3 font-medium text-gray-600">Pay. Amount</th>
-                      <th className="text-right py-3 px-3 font-medium text-gray-600">Diff</th>
+                      <th className="text-right py-3 px-3 font-medium text-gray-600">Allocated</th>
                       <th className="text-center py-3 px-3 font-medium text-gray-600">Confidence</th>
                       <th className="text-center py-3 px-3 font-medium text-gray-600">Type</th>
                       <th className="text-center py-3 px-3 font-medium text-gray-600">Status</th>
@@ -176,20 +276,35 @@ export default function ReconciliationPage() {
                   <tbody>
                     {results.map((r: ReconciliationResultRow) => (
                       <tr key={r.id} className={`border-b border-gray-50 hover:bg-gray-50 cursor-pointer ${selectedResult?.id === r.id ? 'bg-indigo-50' : ''}`} onClick={() => setSelectedResult(r)}>
+                        <td className="py-3 px-3" onClick={(e) => e.stopPropagation()}>
+                          {isActionable(r) ? (
+                            <input
+                              type="checkbox"
+                              aria-label={`Select result ${r.id}`}
+                              checked={selectedIds.has(r.id)}
+                              onChange={() => toggleSelected(r.id)}
+                            />
+                          ) : null}
+                        </td>
                         <td className="py-3 px-3">
                           <div className="font-medium">{r.invoice_id || '-'}</div>
                           <div className="text-xs text-gray-500">{r.inv_customer || ''}</div>
                         </td>
                         <td className="py-3 px-3">
-                          <div className="font-medium">{r.pay_id || r.bank_txn_id || '-'}</div>
-                          <div className="text-xs text-gray-500">{r.pay_customer || r.bank_payer || ''}</div>
+                          <div className="font-medium">
+                            {[r.pay_id, r.bank_txn_id].filter(Boolean).join(' + ') || '-'}
+                          </div>
+                          <div className="text-xs text-gray-500">
+                            {r.pay_amount || r.bank_amount ? `${fmt(r.pay_amount || r.bank_amount || 0)} · ` : ''}
+                            {r.pay_customer || r.bank_payer || ''}
+                          </div>
                         </td>
-                        <td className="py-3 px-3 text-right">{fmt(r.inv_amount || 0)}</td>
-                        <td className="py-3 px-3 text-right">{fmt(r.pay_amount || r.bank_amount || 0)}</td>
+                        <td className="py-3 px-3 text-right">{r.invoice_id ? fmt(r.inv_amount || 0) : '-'}</td>
                         <td className="py-3 px-3 text-right">
-                          <span className={Math.abs((r.inv_amount || 0) - (r.pay_amount || r.bank_amount || 0)) < 1 ? 'text-emerald-600' : 'text-amber-600'}>
-                            {fmt(Math.abs((r.inv_amount || 0) - (r.pay_amount || r.bank_amount || 0)))}
+                          <span className={r.allocated_amount && r.allocated_amount > 0 ? 'font-medium text-gray-900' : 'text-gray-400'}>
+                            {r.allocated_amount && r.allocated_amount > 0 ? fmt(r.allocated_amount) : '-'}
                           </span>
+                          {r.is_manual && <span className="ml-1 text-[10px] uppercase tracking-wide text-indigo-600">manual</span>}
                         </td>
                         <td className="py-3 px-3 text-center"><ConfidenceScore score={r.confidence_score} showBar /></td>
                         <td className="py-3 px-3 text-center"><StatusBadge status={r.match_type} /></td>
@@ -226,13 +341,23 @@ export default function ReconciliationPage() {
                       <p className="text-xs text-gray-500">{selectedResult.inv_date || ''}</p>
                     </div>
                     <div className="p-3 bg-gray-50 rounded-lg">
-                      <h4 className="text-xs font-medium text-gray-500 mb-2">Payment</h4>
-                      <p className="font-medium">{selectedResult.pay_id || selectedResult.bank_txn_id || 'N/A'}</p>
+                      <h4 className="text-xs font-medium text-gray-500 mb-2">Receipt (payment / bank credit)</h4>
+                      <p className="font-medium">{[selectedResult.pay_id, selectedResult.bank_txn_id].filter(Boolean).join(' + ') || 'N/A'}</p>
                       <p className="text-sm text-gray-600">{selectedResult.pay_customer || selectedResult.bank_payer || ''}</p>
                       <p className="text-lg font-bold mt-1">{fmt(selectedResult.pay_amount || selectedResult.bank_amount || 0)}</p>
                       <p className="text-xs text-gray-500">{selectedResult.pay_date || selectedResult.bank_date || ''}</p>
                     </div>
                   </div>
+
+                  {(selectedResult.allocated_amount ?? 0) > 0 && (
+                    <div className="flex items-center justify-between p-3 bg-emerald-50 rounded-lg border border-emerald-100 text-sm">
+                      <span className="text-emerald-800">Amount applied to this invoice</span>
+                      <span className="font-semibold text-emerald-900">{fmt(selectedResult.allocated_amount || 0)}</span>
+                    </div>
+                  )}
+                  {selectedResult.is_manual && (
+                    <p className="text-xs text-indigo-600">This status was set manually and will be carried over on the next run.</p>
+                  )}
 
                   {/* AI Analysis */}
                   <div>
@@ -264,11 +389,35 @@ export default function ReconciliationPage() {
                   </div>
 
                   {/* Actions */}
-                  <div className="flex gap-2 pt-2">
-                    <Button variant="success" size="sm" icon={<CheckCircle className="w-4 h-4" />} onClick={() => handleAction(selectedResult.id, 'approve')} disabled={selectedResult.status === 'approved'}>Approve</Button>
-                    <Button variant="danger" size="sm" icon={<XCircle className="w-4 h-4" />} onClick={() => handleAction(selectedResult.id, 'reject')} disabled={selectedResult.status === 'rejected'}>Reject</Button>
-                    <Button variant="warning" size="sm" icon={<AlertTriangle className="w-4 h-4" />} onClick={() => handleAction(selectedResult.id, 'flag')}>Flag</Button>
-                  </div>
+                  {(() => {
+                    const isMatchedPair = !!selectedResult.invoice_id && (!!selectedResult.payment_transaction_id || !!selectedResult.bank_transaction_id) && selectedResult.match_type !== 'duplicate';
+                    return (
+                      <div className="flex flex-wrap items-center gap-2 pt-2">
+                        {isMatchedPair ? (
+                          <>
+                            <Button variant="success" size="sm" icon={<CheckCircle className="w-4 h-4" />} onClick={() => handleAction(selectedResult.id, 'approve')} disabled={selectedResult.status === 'approved'}>Approve</Button>
+                            <Button variant="danger" size="sm" icon={<XCircle className="w-4 h-4" />} onClick={() => handleAction(selectedResult.id, 'reject')} disabled={selectedResult.status === 'rejected'}>Reject</Button>
+                            <Button variant="warning" size="sm" icon={<AlertTriangle className="w-4 h-4" />} onClick={() => handleAction(selectedResult.id, 'flag')} disabled={selectedResult.status === 'flagged'}>Flag</Button>
+                          </>
+                        ) : (
+                          <p className="text-xs text-gray-500">
+                            {selectedResult.match_type === 'duplicate'
+                              ? 'This row is a suspected duplicate, not a proposed match.'
+                              : 'This row is not a proposed invoice–receipt match, so there is nothing to approve here.'}
+                            {selectedResult.match_type === 'duplicate' && (
+                              <button
+                                className="ml-2 text-red-600 hover:underline disabled:text-gray-400"
+                                onClick={() => handleAction(selectedResult.id, 'reject')}
+                                disabled={selectedResult.status === 'rejected'}
+                              >
+                                Dismiss duplicate
+                              </button>
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </Card>
             </div>

@@ -86,6 +86,10 @@ export interface ReconciliationResult {
   description_similarity: number;
   status: string;
   ai_explanation: string;
+  /** Amount of the matched receipt applied to this invoice (partial/bulk support). */
+  allocated_amount?: number;
+  /** True when a human approved/rejected/flagged this result. */
+  is_manual?: boolean;
   created_at: string;
   invoice?: Invoice | null;
   bank_transaction?: BankTransaction | null;
@@ -103,6 +107,7 @@ export interface Exception {
   payment_id?: string | null;
   bank_transaction_id?: string | null;
   description: string;
+  run_id?: string | null;
   created_at: string;
   updated_at: string;
 }

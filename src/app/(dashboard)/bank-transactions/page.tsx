@@ -1,7 +1,8 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
-import { Building2, Search, Download, ArrowUpRight, ArrowDownRight } from 'lucide-react';
+import { Suspense, useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { Building2, Search, Download, ArrowUpRight, ArrowDownRight, Trash2 } from 'lucide-react';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
@@ -9,14 +10,15 @@ import Select from '@/components/ui/Select';
 import StatusBadge from '@/components/ui/StatusBadge';
 import EmptyState from '@/components/ui/EmptyState';
 import type { BankTransaction } from '@/lib/types';
+import { downloadCsv } from '@/lib/csv';
+import { useCurrency } from '@/components/providers/CurrencyProvider';
 
-const fmt = (n: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0 }).format(n);
-
-export default function BankTransactionsPage() {
+function BankTransactionsView({ initialSearch }: { initialSearch: string }) {
+  const { format: fmt } = useCurrency();
   const [txns, setTxns] = useState<BankTransaction[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch);
   const [matchStatus, setMatchStatus] = useState('');
   const [loading, setLoading] = useState(true);
 
@@ -43,6 +45,28 @@ export default function BankTransactionsPage() {
 
   const totalPages = Math.ceil(total / 20);
 
+  const exportTxns = () => {
+    downloadCsv('bank-transactions.csv', txns.map(t => ({
+      'Transaction ID': t.transaction_id,
+      'Date': t.transaction_date,
+      'Description': t.description,
+      'Payer': t.payer_name,
+      'Reference': t.reference_number,
+      'Amount': t.amount,
+      'Type': t.transaction_type,
+      'Status': t.status,
+      'Match Status': t.match_status,
+    })));
+  };
+
+  const removeTxn = async (t: BankTransaction) => {
+    if (!window.confirm(`Delete transaction ${t.transaction_id ?? t.id}? This cannot be undone.`)) return;
+    await fetch(`/api/bank-transactions/${t.id}`, { method: 'DELETE' });
+    const data = await fetchData();
+    setTxns(data.transactions || []);
+    setTotal(data.total || 0);
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -50,7 +74,7 @@ export default function BankTransactionsPage() {
           <h1 className="text-2xl font-bold text-gray-900">Bank Transactions</h1>
           <p className="text-sm text-gray-500">{total} total transactions</p>
         </div>
-        <Button variant="secondary" size="sm" icon={<Download className="w-4 h-4" />}>Export</Button>
+        <Button variant="secondary" size="sm" icon={<Download className="w-4 h-4" />} onClick={exportTxns}>Export</Button>
       </div>
 
       <div className="flex flex-wrap gap-3 items-center">
@@ -60,9 +84,10 @@ export default function BankTransactionsPage() {
         <Select value={matchStatus} onChange={(e) => { setMatchStatus(e.target.value); setPage(1); }} options={[
           { value: '', label: 'All Match Status' },
           { value: 'matched', label: 'Matched' },
+          { value: 'review', label: 'In Review' },
           { value: 'unmatched', label: 'Unmatched' },
+          { value: 'partial', label: 'Partial (unapplied amount)' },
           { value: 'duplicate', label: 'Duplicate' },
-          { value: 'flagged', label: 'Flagged' },
         ]} />
       </div>
 
@@ -83,6 +108,7 @@ export default function BankTransactionsPage() {
                   <th className="text-center py-3 px-4 font-medium text-gray-600">Type</th>
                   <th className="text-center py-3 px-4 font-medium text-gray-600">Status</th>
                   <th className="text-center py-3 px-4 font-medium text-gray-600">Match</th>
+                  <th className="text-center py-3 px-4 font-medium text-gray-600">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -113,6 +139,9 @@ export default function BankTransactionsPage() {
                       </td>
                       <td className="py-3 px-4 text-center"><StatusBadge status={t.status} /></td>
                       <td className="py-3 px-4 text-center"><StatusBadge status={t.match_status} /></td>
+                      <td className="py-3 px-4 text-center">
+                        <button className="p-1 hover:bg-red-50 rounded" onClick={() => removeTxn(t)} title="Delete"><Trash2 className="w-4 h-4 text-red-400" /></button>
+                      </td>
                     </tr>
                   ))
                 )}
@@ -131,5 +160,18 @@ export default function BankTransactionsPage() {
         </Card>
       )}
     </div>
+  );
+}
+
+function BankTransactionsPageInner() {
+  const initialSearch = useSearchParams().get('search') || '';
+  return <BankTransactionsView key={initialSearch} initialSearch={initialSearch} />;
+}
+
+export default function BankTransactionsPage() {
+  return (
+    <Suspense fallback={<div className="p-6 text-sm text-gray-500">Loading…</div>}>
+      <BankTransactionsPageInner />
+    </Suspense>
   );
 }

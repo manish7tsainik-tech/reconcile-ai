@@ -1,7 +1,8 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
-import { CreditCard, Search, Download } from 'lucide-react';
+import { Suspense, useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { CreditCard, Search, Download, Trash2 } from 'lucide-react';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
@@ -9,14 +10,15 @@ import Select from '@/components/ui/Select';
 import StatusBadge from '@/components/ui/StatusBadge';
 import EmptyState from '@/components/ui/EmptyState';
 import type { PaymentTransaction } from '@/lib/types';
+import { downloadCsv } from '@/lib/csv';
+import { useCurrency } from '@/components/providers/CurrencyProvider';
 
-const fmt = (n: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0 }).format(n);
-
-export default function PaymentGatewayPage() {
+function PaymentGatewayView({ initialSearch }: { initialSearch: string }) {
+  const { format: fmt } = useCurrency();
   const [txns, setTxns] = useState<PaymentTransaction[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch);
   const [gateway, setGateway] = useState('');
   const [matchStatus, setMatchStatus] = useState('');
   const [loading, setLoading] = useState(true);
@@ -45,6 +47,28 @@ export default function PaymentGatewayPage() {
 
   const totalPages = Math.ceil(total / 20);
 
+  const exportTxns = () => {
+    downloadCsv('payment-gateway.csv', txns.map(t => ({
+      'Payment ID': t.payment_id,
+      'Order ID': t.order_id,
+      'Customer': t.customer_name,
+      'Date': t.payment_date,
+      'Amount': t.amount,
+      'Gateway': t.gateway,
+      'Method': t.payment_method,
+      'Status': t.status,
+      'Match Status': t.match_status,
+    })));
+  };
+
+  const removeTxn = async (t: PaymentTransaction) => {
+    if (!window.confirm(`Delete payment ${t.payment_id ?? t.transaction_id ?? t.id}? This cannot be undone.`)) return;
+    await fetch(`/api/payment-transactions/${t.id}`, { method: 'DELETE' });
+    const data = await fetchData();
+    setTxns(data.transactions || []);
+    setTotal(data.total || 0);
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -52,7 +76,7 @@ export default function PaymentGatewayPage() {
           <h1 className="text-2xl font-bold text-gray-900">Payment Gateway</h1>
           <p className="text-sm text-gray-500">{total} payment transactions</p>
         </div>
-        <Button variant="secondary" size="sm" icon={<Download className="w-4 h-4" />}>Export</Button>
+        <Button variant="secondary" size="sm" icon={<Download className="w-4 h-4" />} onClick={exportTxns}>Export</Button>
       </div>
 
       <div className="flex flex-wrap gap-3 items-center">
@@ -68,8 +92,10 @@ export default function PaymentGatewayPage() {
         <Select value={matchStatus} onChange={(e) => { setMatchStatus(e.target.value); setPage(1); }} options={[
           { value: '', label: 'All Match Status' },
           { value: 'matched', label: 'Matched' },
+          { value: 'review', label: 'In Review' },
           { value: 'unmatched', label: 'Unmatched' },
           { value: 'partial', label: 'Partial' },
+          { value: 'duplicate', label: 'Duplicate' },
         ]} />
       </div>
 
@@ -90,6 +116,7 @@ export default function PaymentGatewayPage() {
                   <th className="text-left py-3 px-4 font-medium text-gray-600">Method</th>
                   <th className="text-center py-3 px-4 font-medium text-gray-600">Status</th>
                   <th className="text-center py-3 px-4 font-medium text-gray-600">Match</th>
+                  <th className="text-center py-3 px-4 font-medium text-gray-600">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -113,6 +140,9 @@ export default function PaymentGatewayPage() {
                       <td className="py-3 px-4 text-gray-500">{t.payment_method}</td>
                       <td className="py-3 px-4 text-center"><StatusBadge status={t.status} /></td>
                       <td className="py-3 px-4 text-center"><StatusBadge status={t.match_status} /></td>
+                      <td className="py-3 px-4 text-center">
+                        <button className="p-1 hover:bg-red-50 rounded" onClick={() => removeTxn(t)} title="Delete"><Trash2 className="w-4 h-4 text-red-400" /></button>
+                      </td>
                     </tr>
                   ))
                 )}
@@ -131,5 +161,18 @@ export default function PaymentGatewayPage() {
         </Card>
       )}
     </div>
+  );
+}
+
+function PaymentGatewayPageInner() {
+  const initialSearch = useSearchParams().get('search') || '';
+  return <PaymentGatewayView key={initialSearch} initialSearch={initialSearch} />;
+}
+
+export default function PaymentGatewayPage() {
+  return (
+    <Suspense fallback={<div className="p-6 text-sm text-gray-500">Loading…</div>}>
+      <PaymentGatewayPageInner />
+    </Suspense>
   );
 }

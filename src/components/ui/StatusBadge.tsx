@@ -28,6 +28,7 @@ const statusConfig: Record<string, { label: string; color: string }> = {
   overpayment:   { label: "Overpayment",   color: "bg-orange-100 text-orange-700" },
 
   unmatched:     { label: "Unmatched",     color: "bg-gray-100 text-gray-600" },
+  superseded:    { label: "Superseded",    color: "bg-gray-100 text-gray-500" },
   ignored:       { label: "Ignored",       color: "bg-gray-100 text-gray-500" },
   refunded:      { label: "Refunded",      color: "bg-gray-100 text-gray-600" },
   cancelled:     { label: "Cancelled",     color: "bg-gray-100 text-gray-600" },
