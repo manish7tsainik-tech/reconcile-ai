@@ -1,21 +1,19 @@
 import { NextResponse } from 'next/server';
 import { query, queryOne } from '@/database/connection';
 import type { AuditLog, CountRow } from '@/lib/types';
-import { errorMessage } from '@/lib/api';
-import { getSessionUser } from '@/lib/auth';
+import { errorMessage, parsePagination } from '@/lib/api';
+import { getCurrentUser } from '@/lib/auth';
 
 export async function GET(request: Request) {
   try {
-    const user = getSessionUser(request);
+    const user = await getCurrentUser(request);
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
     const { searchParams } = new URL(request.url);
-    const page = parseInt(searchParams.get('page') || '1');
-    const limit = parseInt(searchParams.get('limit') || '50');
+    const { page, limit, offset } = parsePagination(searchParams);
     const actionFilter = searchParams.get('action') || '';
-    const offset = (page - 1) * limit;
 
     const where = actionFilter ? 'WHERE action = ?' : '';
     const params: unknown[] = actionFilter ? [actionFilter] : [];

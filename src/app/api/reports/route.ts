@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { query, queryOne } from '@/database/connection';
 import { errorMessage } from '@/lib/api';
-import { getSessionUser } from '@/lib/auth';
+import { getCurrentUser } from '@/lib/auth';
 import { formatCurrency } from '@/lib/format';
 import type { ReconciliationRun, Settings } from '@/lib/types';
 
@@ -350,7 +350,7 @@ async function buildReport(type: string, currency: string, options: { includeSup
 
 export async function POST(request: Request) {
   try {
-    const user = getSessionUser(request);
+    const user = await getCurrentUser(request);
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }

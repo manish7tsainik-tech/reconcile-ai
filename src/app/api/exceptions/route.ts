@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import { execute, query, queryOne } from '@/database/connection';
 import type { Exception, CountRow } from '@/lib/types';
-import { errorMessage } from '@/lib/api';
-import { getSessionUser, requireAdmin } from '@/lib/auth';
+import { errorMessage, parsePagination } from '@/lib/api';
+import { getCurrentUser, requireAdmin } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
 
 const VALID_STATUSES = new Set(['open', 'investigating', 'waiting', 'resolved', 'rejected']);
@@ -19,7 +19,7 @@ interface ExceptionCounts {
 
 export async function GET(request: Request) {
   try {
-    const user = getSessionUser(request);
+    const user = await getCurrentUser(request);
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -28,9 +28,7 @@ export async function GET(request: Request) {
     const type = searchParams.get('type') || '';
     const status = searchParams.get('status') || '';
     const priority = searchParams.get('priority') || '';
-    const page = Math.max(1, parseInt(searchParams.get('page') || '1'));
-    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit') || '50')));
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(searchParams);
 
     // Exceptions superseded by a newer reconciliation run are hidden by default.
     let where = "WHERE status <> 'superseded'";
