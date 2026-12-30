@@ -2,14 +2,14 @@ import { NextResponse } from 'next/server';
 import { execute, queryOne } from '@/database/connection';
 import type { Settings } from '@/lib/types';
 import { errorMessage } from '@/lib/api';
-import { getSessionUser, requireAdmin } from '@/lib/auth';
+import { getCurrentUser, requireAdmin } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
 
 const SUPPORTED_CURRENCIES = new Set(['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'AUD', 'CAD']);
 
 export async function GET(request: Request) {
   try {
-    const user = getSessionUser(request);
+    const user = await getCurrentUser(request);
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }

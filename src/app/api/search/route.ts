@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { query } from '@/database/connection';
-import { errorMessage } from '@/lib/api';
-import { getSessionUser } from '@/lib/auth';
+import { errorMessage, intParam } from '@/lib/api';
+import { getCurrentUser } from '@/lib/auth';
 
 /**
  * Global quick search used by the top bar: matches invoices, bank transactions
@@ -9,7 +9,7 @@ import { getSessionUser } from '@/lib/auth';
  */
 export async function GET(request: Request) {
   try {
-    const user = getSessionUser(request);
+    const user = await getCurrentUser(request);
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -22,7 +22,7 @@ export async function GET(request: Request) {
     if (q.length > 200) {
       return NextResponse.json({ error: 'Search query is too long' }, { status: 400 });
     }
-    const limit = Math.min(25, Math.max(1, parseInt(searchParams.get('limit') || '10')));
+    const limit = intParam(searchParams.get('limit'), 10, 1, 25);
     const like = `%${q}%`;
 
     const [invoices, bankTransactions, paymentTransactions] = await Promise.all([

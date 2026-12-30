@@ -1,14 +1,14 @@
 import { NextResponse } from 'next/server';
 import { insertMany, query, queryOne, transaction } from '@/database/connection';
 import type { PaymentTransaction, PaymentTransactionInput, CountRow } from '@/lib/types';
-import { errorMessage } from '@/lib/api';
-import { getSessionUser, requireAdmin } from '@/lib/auth';
+import { errorMessage, parsePagination } from '@/lib/api';
+import { getCurrentUser, requireAdmin } from '@/lib/auth';
 import { filterExisting } from '@/lib/dedup';
 import { logAudit } from '@/lib/audit';
 
 export async function GET(request: Request) {
   try {
-    const user = getSessionUser(request);
+    const user = await getCurrentUser(request);
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -18,9 +18,7 @@ export async function GET(request: Request) {
     const status = searchParams.get('status') || '';
     const matchStatus = searchParams.get('match_status') || '';
     const gateway = searchParams.get('gateway') || '';
-    const page = parseInt(searchParams.get('page') || '1');
-    const limit = parseInt(searchParams.get('limit') || '50');
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(searchParams);
 
     let where = 'WHERE 1=1';
     const params: (string | number)[] = [];

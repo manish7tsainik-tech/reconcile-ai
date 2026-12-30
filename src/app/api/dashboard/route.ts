@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { query, queryOne } from '@/database/connection';
 import { errorMessage } from '@/lib/api';
-import { getSessionUser } from '@/lib/auth';
+import { getCurrentUser } from '@/lib/auth';
 import type { ReconciliationRun, Settings } from '@/lib/types';
 
 interface ResultGroupRow {
@@ -16,7 +16,7 @@ interface ResultGroupRow {
  */
 export async function GET(request: Request) {
   try {
-    const user = getSessionUser(request);
+    const user = await getCurrentUser(request);
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }

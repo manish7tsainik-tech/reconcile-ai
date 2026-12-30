@@ -2,8 +2,8 @@ import { NextResponse } from 'next/server';
 import { bulkUpdate, insertMany, query, queryOne, transaction } from '@/database/connection';
 import { runReconciliation, type ManualDecision } from '@/lib/reconciliation-engine';
 import { v4 as uuidv4 } from 'uuid';
-import { errorMessage } from '@/lib/api';
-import { getSessionUser, requireAdmin } from '@/lib/auth';
+import { errorMessage, parsePagination } from '@/lib/api';
+import { getCurrentUser, requireAdmin } from '@/lib/auth';
 import { logAudit } from '@/lib/audit';
 import type {
   Settings, Invoice, BankTransaction, PaymentTransaction, ReconciliationRun,
@@ -189,7 +189,7 @@ export async function POST(request: Request) {
 
 export async function GET(request: Request) {
   try {
-    const user = getSessionUser(request);
+    const user = await getCurrentUser(request);
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -198,9 +198,7 @@ export async function GET(request: Request) {
     const runId = searchParams.get('run_id');
     const status = searchParams.get('status') || '';
     const matchType = searchParams.get('match_type') || '';
-    const page = Math.max(1, parseInt(searchParams.get('page') || '1'));
-    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit') || '50')));
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(searchParams);
 
     if (runId) {
       const results = await query(
