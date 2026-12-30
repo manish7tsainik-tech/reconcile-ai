@@ -3,7 +3,8 @@ import { execute, query, queryOne } from '@/database/connection';
 import { v4 as uuidv4 } from 'uuid';
 import type { User } from '@/lib/types';
 import { errorMessage } from '@/lib/api';
-import { hashPassword, setSessionCookie } from '@/lib/auth';
+import { hashPassword, setSessionCookie, ROLE_ADMIN, ROLE_VIEWER } from '@/lib/auth';
+import { logAudit } from '@/lib/audit';
 
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -19,9 +20,11 @@ async function hasActiveAdmin(): Promise<boolean> {
 }
 
 /**
- * Public sign-up is only available for bootstrapping the first administrator.
- * Once an administrator exists, further accounts are created from Settings →
- * Team by an administrator (POST /api/users).
+ * Public registration.
+ * - While no active administrator exists, the first account to register becomes
+ *   the administrator (it may also claim a legacy locked account by email).
+ * - Once an administrator exists, new registrations are welcome and receive the
+ *   read-only `viewer` role; administrators can promote them from Settings → Team.
  */
 export async function POST(request: Request) {
   try {
@@ -38,31 +41,40 @@ export async function POST(request: Request) {
     }
 
     const bootstrap = !(await hasActiveAdmin());
-    if (!bootstrap) {
-      return NextResponse.json(
-        { error: 'Sign-up is disabled because an administrator account already exists. Ask an administrator to create an account for you from Settings → Team.' },
-        { status: 403 },
-      );
-    }
-
     const existing = await queryOne<User>('SELECT * FROM users WHERE lower(email) = lower(?)', [trimmedEmail]);
-    let userId: string;
+    const displayName = (name || '').trim();
 
-    if (existing) {
-      if (!existing.password_hash.startsWith('locked')) {
-        return NextResponse.json({ error: 'Email already exists' }, { status: 400 });
-      }
-      // Claim a legacy locked account (e.g. the old demo admin) with a real password.
+    let userId: string;
+    let created = false;
+
+    if (bootstrap && existing && existing.password_hash.startsWith('locked')) {
+      // Claim a legacy locked account (e.g. the old demo admin) as the first administrator.
       userId = existing.id;
       await execute(
         'UPDATE users SET name = ?, password_hash = ?, role = ? WHERE id = ?',
-        [name?.trim() || existing.name || trimmedEmail.split('@')[0], hashPassword(password), 'admin', userId],
+        [
+          displayName || existing.name || trimmedEmail.split('@')[0],
+          hashPassword(password),
+          ROLE_ADMIN,
+          userId,
+        ],
+      );
+    } else if (existing) {
+      return NextResponse.json(
+        { error: 'An account with this email already exists. Try signing in instead.' },
+        { status: 409 },
       );
     } else {
       userId = uuidv4();
+      const role = bootstrap ? ROLE_ADMIN : ROLE_VIEWER;
       await execute('INSERT INTO users (id, email, name, password_hash, role) VALUES (?, ?, ?, ?, ?)', [
-        userId, trimmedEmail, name?.trim() || trimmedEmail.split('@')[0], hashPassword(password), 'admin',
+        userId,
+        trimmedEmail,
+        displayName || trimmedEmail.split('@')[0],
+        hashPassword(password),
+        role,
       ]);
+      created = true;
     }
 
     const user = await queryOne<User>('SELECT * FROM users WHERE id = ?', [userId]);
@@ -74,7 +86,16 @@ export async function POST(request: Request) {
       created_at: user!.created_at,
     };
 
-    const res = NextResponse.json({ user: safeUser });
+    await logAudit({
+      userId: user!.id,
+      userName: user!.email,
+      action: 'REGISTER_ACCOUNT',
+      recordType: 'user',
+      recordId: user!.id,
+      newValue: `${user!.email} (${user!.role})`,
+    });
+
+    const res = NextResponse.json({ user: safeUser }, { status: created ? 201 : 200 });
     return setSessionCookie(res, { id: user!.id, email: user!.email, role: user!.role });
   } catch (error: unknown) {
     return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
@@ -84,7 +105,11 @@ export async function POST(request: Request) {
 export async function GET() {
   try {
     const needsSetup = !(await hasActiveAdmin());
-    return NextResponse.json({ needsSetup, minPasswordLength: MIN_PASSWORD_LENGTH });
+    return NextResponse.json({
+      needsSetup,
+      registrationOpen: true,
+      minPasswordLength: MIN_PASSWORD_LENGTH,
+    });
   } catch (error: unknown) {
     return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }

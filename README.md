@@ -13,7 +13,7 @@ Invoice ↔ payment gateway ↔ bank statement reconciliation dashboard built wi
   5. Raises exceptions on every side: `unmatched_invoice`, `partial_payment`, `unmatched_payment`, `unmatched_bank_credit`, `missing_bank_settlement`, `overpayment`, `duplicate_payment`, `duplicate_bank_credit`.
 - **Non-destructive runs**: every run stores its own results/exceptions; old runs and results are kept, open exceptions from the previous run are marked `superseded`, investigating/resolved ones are preserved, and manual approve/reject/flag decisions carry over into future runs (rejected pairs stay rejected unless approved again; dismissed duplicates are not re-flagged).
 - **Review UI**: reconciliation results show allocated amounts, manual markers, score breakdowns and explanations; approve/reject/flag individually or in bulk; exception centre with priority counts and status workflow; audit log records the real session user.
-- **Auth & roles**: cookie-based sessions signed with `AUTH_SECRET`, password hashing with per-user salts, first-run administrator bootstrap, admin-managed team accounts, `admin` (full access) and `viewer` (read-only) roles enforced on the server for every write endpoint.
+- **Auth & roles**: cookie-based sessions signed with `AUTH_SECRET`, password hashing with per-user salts, first-run administrator bootstrap, open self-registration (new accounts join as read-only viewers), admin-managed team accounts, and `admin` (full access) / `viewer` (read-only) roles enforced on the server for every write endpoint.
 - **Dashboard, reports, search & notifications**: SQL-aggregated dashboard, JSON/CSV reports generated server-side (exceptions exclude superseded rows by default), global search across invoices/bank transactions/payments, persistent per-user notifications with read state, and a currency setting that formats amounts consistently across the UI.
 - **Settings** (tolerances, thresholds, currency) and exception updates are validated and audited.
 
@@ -37,12 +37,13 @@ Environment variables (`.env.local`):
 ### First-run setup and accounts
 
 1. Open http://localhost:3000 — you are redirected to `/login`.
-2. When no active administrator exists, **Sign up** is open. The first account created becomes the `admin` and is signed in automatically.
-3. After that, public sign-up is closed (`/signup` shows "Sign-up is closed" and `POST /api/auth/signup` returns `403`). Administrators add further accounts from **Settings → Team**, choosing `admin` (full access) or `viewer` (read-only), and can reset passwords, demote or remove members there. The last administrator cannot be demoted or deleted, and you cannot delete your own account.
-4. Every user can change their own password in **Settings → Security**; the current password is required.
-5. Use **Load Demo Data** (administrators only) to seed sample invoices, bank transactions and gateway payments, then open **Reconciliation → Run Reconciliation**.
+2. When no active administrator exists, **Sign up** (`/signup`) sets up the app: the first account created becomes the `admin` and is signed in automatically.
+3. After that, anyone can still self-register from the **Register now** link on the login page or `/signup`. Self-registered accounts always receive the read-only `viewer` role and are signed in automatically; duplicate emails are rejected with `409`.
+4. Administrators manage all accounts from **Settings → Team**: add members directly, promote a viewer to `admin` (full access) or demote an admin, reset passwords, or remove accounts. The last administrator cannot be demoted or deleted, and you cannot delete your own account.
+5. Every user can change their own password in **Settings → Change Password**; the current password is required.
+6. Use **Load Demo Data** (administrators only) to seed sample invoices, bank transactions and gateway payments, then open **Reconciliation → Run Reconciliation**.
 
-Legacy accounts created by older builds are locked and cannot log in until an administrator resets their password or the owner claims the account through first-run sign-up with the same email.
+Legacy accounts created by older builds are locked and cannot log in until an administrator resets their password from Settings → Team or the owner claims the account through first-run sign-up with the same email.
 
 ## Scripts
 

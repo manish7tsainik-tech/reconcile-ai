@@ -14,15 +14,16 @@ export default function SignupPage() {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  // null = still checking, true = first-run setup allowed, false = closed.
+  // null = still checking, true = first-run setup (first account becomes admin),
+  // false = an admin exists, so new registrations join as read-only viewers.
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
 
   useEffect(() => {
     let active = true;
     fetch('/api/auth/signup')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => { if (active) setNeedsSetup(data ? data.needsSetup !== false : true); })
-      .catch(() => { if (active) setNeedsSetup(true); });
+      .then((data) => { if (active) setNeedsSetup(data ? Boolean(data.needsSetup) : false); })
+      .catch(() => { if (active) setNeedsSetup(false); });
     return () => { active = false; };
   }, []);
 
@@ -44,8 +45,7 @@ export default function SignupPage() {
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        setError(data.error || 'Signup failed. Please try again.');
-        if (res.status === 403) setNeedsSetup(false);
+        setError(data.error || 'Registration failed. Please try again.');
         setLoading(false);
         return;
       }
@@ -59,6 +59,8 @@ export default function SignupPage() {
     }
   }
 
+  const isBootstrap = needsSetup === true;
+
   return (
     <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-indigo-600 to-indigo-800 px-4">
       <div className="w-full max-w-md">
@@ -71,108 +73,97 @@ export default function SignupPage() {
         </div>
 
         <div className="bg-white rounded-2xl shadow-xl p-8">
-          {needsSetup === false ? (
-            <div className="text-center space-y-4">
-              <h1 className="text-2xl font-bold text-gray-900">Sign-up is closed</h1>
-              <p className="text-sm text-gray-500">
-                An administrator account already exists. New accounts are created by an administrator from{' '}
-                <strong>Settings → Team</strong>.
-              </p>
-              <Link
-                href="/login"
-                className="inline-block w-full py-2.5 px-4 bg-indigo-600 text-white text-sm font-medium rounded-lg hover:bg-indigo-700 transition-colors"
-              >
-                Go to Sign In
-              </Link>
+          <h1 className="text-2xl font-bold text-gray-900 mb-1">
+            {isBootstrap ? 'Set up ReconcileAI' : 'Create your account'}
+          </h1>
+          <p className="text-sm text-gray-500 mb-6">
+            {isBootstrap
+              ? 'Create the first administrator account. Once it exists, new registrations join as read-only viewers and administrators can add or promote team members from Settings → Team.'
+              : 'Register to get access to ReconcileAI. New accounts start with read-only access — an administrator can grant write access from Settings → Team.'}
+          </p>
+
+          {error && (
+            <div className="mb-4 p-3 bg-red-50 text-red-600 text-sm rounded-lg">
+              {error}
             </div>
-          ) : (
-            <>
-              <h1 className="text-2xl font-bold text-gray-900 mb-1">Set up ReconcileAI</h1>
-              <p className="text-sm text-gray-500 mb-6">
-                Create the first administrator account. After this, public sign-up is closed and administrators
-                can add team members from Settings → Team.
-              </p>
-
-              {error && (
-                <div className="mb-4 p-3 bg-red-50 text-red-600 text-sm rounded-lg">
-                  {error}
-                </div>
-              )}
-
-              <form onSubmit={handleSubmit} className="space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Full Name</label>
-                  <div className="relative">
-                    <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <input
-                      type="text"
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                      placeholder="Admin User"
-                      autoComplete="name"
-                      required
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Email</label>
-                  <div className="relative">
-                    <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <input
-                      type="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                      placeholder="admin@company.com"
-                      autoComplete="email"
-                      required
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Password</label>
-                  <div className="relative">
-                    <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <input
-                      type="password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                      placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
-                      autoComplete="new-password"
-                      minLength={MIN_PASSWORD_LENGTH}
-                      required
-                    />
-                  </div>
-                  <p className="text-xs text-gray-500 mt-1">At least {MIN_PASSWORD_LENGTH} characters.</p>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading || needsSetup === null}
-                  className="w-full py-2.5 px-4 bg-indigo-600 text-white text-sm font-medium rounded-lg hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:opacity-50 transition-colors"
-                >
-                  {loading ? 'Creating account...' : 'Create Administrator Account'}
-                </button>
-              </form>
-
-              <p className="mt-4 text-center text-sm text-gray-500">
-                Already have an account?{' '}
-                <Link href="/login" className="text-indigo-600 font-medium hover:text-indigo-500">
-                  Sign In
-                </Link>
-              </p>
-
-              <div className="mt-6 p-3 bg-gray-50 rounded-lg">
-                <p className="text-xs text-gray-500 text-center">
-                  Your password is salted and hashed before it is stored on the server.
-                </p>
-              </div>
-            </>
           )}
+
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Full Name</label>
+              <div className="relative">
+                <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                <input
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                  placeholder={isBootstrap ? 'Admin User' : 'Your name'}
+                  autoComplete="name"
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Email</label>
+              <div className="relative">
+                <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                  placeholder="you@company.com"
+                  autoComplete="email"
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Password</label>
+              <div className="relative">
+                <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                  placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+                  autoComplete="new-password"
+                  minLength={MIN_PASSWORD_LENGTH}
+                  required
+                />
+              </div>
+              <p className="text-xs text-gray-500 mt-1">At least {MIN_PASSWORD_LENGTH} characters.</p>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading || needsSetup === null}
+              className="w-full py-2.5 px-4 bg-indigo-600 text-white text-sm font-medium rounded-lg hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:opacity-50 transition-colors"
+            >
+              {loading
+                ? 'Creating account...'
+                : isBootstrap
+                  ? 'Create Administrator Account'
+                  : 'Create Account'}
+            </button>
+          </form>
+
+          <p className="mt-4 text-center text-sm text-gray-500">
+            Already have an account?{' '}
+            <Link href="/login" className="text-indigo-600 font-medium hover:text-indigo-500">
+              Sign In
+            </Link>
+          </p>
+
+          <div className="mt-6 p-3 bg-gray-50 rounded-lg">
+            <p className="text-xs text-gray-500 text-center">
+              Your password is salted and hashed before it is stored on the server.
+            </p>
+          </div>
         </div>
       </div>
     </div>

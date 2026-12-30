@@ -125,12 +125,15 @@ export default function LoginPage() {
           </form>
 
           <p className="mt-4 text-center text-sm text-gray-500">
-            Need an account? Ask an administrator to create one for you from Settings → Team.
+            Don&apos;t have an account?{' '}
+            <Link href="/signup" className="text-indigo-600 font-medium hover:text-indigo-500">
+              Register now
+            </Link>
           </p>
 
           <div className="mt-6 p-3 bg-gray-50 rounded-lg">
             <p className="text-xs text-gray-500 text-center">
-              Use the email and password you set when your account was created.
+              New accounts start with read-only access. An administrator can upgrade your role from Settings → Team.
             </p>
           </div>
         </div>

@@ -44,11 +44,14 @@ const ADMIN_EMAIL = 'admin@example.com';
 const ADMIN_PASSWORD = 'admin-pass-123';
 const VIEWER_EMAIL = 'viewer@example.com';
 const VIEWER_PASSWORD = 'viewer-pass-123';
+const SELFREG_EMAIL = 'selfreg@example.com';
+const SELFREG_PASSWORD = 'selfreg-pass-123';
 
 let adminCookie = '';
 let viewerCookie = '';
 let adminId = '';
 let viewerId = '';
+let selfregId = '';
 
 function req(
   path: string,
@@ -106,7 +109,7 @@ describe.skipIf(!enabled)('API integration (PostgreSQL)', () => {
     it('reports that setup is needed when no active admin exists', async () => {
       const res = await signupRoute.GET();
       expect(res.status).toBe(200);
-      expect(await jsonBody(res)).toMatchObject({ needsSetup: true });
+      expect(await jsonBody(res)).toMatchObject({ needsSetup: true, registrationOpen: true });
     });
 
     it('rejects a weak password and an invalid email', async () => {
@@ -125,7 +128,7 @@ describe.skipIf(!enabled)('API integration (PostgreSQL)', () => {
         method: 'POST',
         body: { name: 'Test Admin', email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
       }));
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(201);
       const body = await jsonBody<{ user: User }>(res);
       expect(body.user).toMatchObject({ email: ADMIN_EMAIL, name: 'Test Admin', role: 'admin' });
       expect(body.user).not.toHaveProperty('password_hash');
@@ -134,13 +137,53 @@ describe.skipIf(!enabled)('API integration (PostgreSQL)', () => {
       expect(adminCookie).toMatch(/^session=/);
     });
 
-    it('closes public sign-up once an administrator exists', async () => {
-      const status = await jsonBody<{ needsSetup: boolean }>(await signupRoute.GET());
+    it('registers new accounts as read-only viewers once an administrator exists', async () => {
+      const status = await jsonBody<{ needsSetup: boolean; registrationOpen: boolean }>(await signupRoute.GET());
       expect(status.needsSetup).toBe(false);
+      expect(status.registrationOpen).toBe(true);
+
       const res = await signupRoute.POST(req('/api/auth/signup', {
-        method: 'POST', body: { name: 'Sneaky', email: 'sneaky@example.com', password: 'sneaky-pass-123' },
+        method: 'POST', body: { name: 'Self Registered', email: SELFREG_EMAIL, password: SELFREG_PASSWORD },
       }));
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(201);
+      const body = await jsonBody<{ user: User }>(res);
+      expect(body.user).toMatchObject({ email: SELFREG_EMAIL, name: 'Self Registered', role: 'viewer' });
+      expect(body.user).not.toHaveProperty('password_hash');
+      expect(sessionCookieFrom(res)).toMatch(/^session=/);
+      selfregId = body.user.id;
+
+      // The registration is audited and can sign in afterwards.
+      const audit = await queryOne<{ user_id: string; new_value: string }>(
+        "SELECT user_id, new_value FROM audit_logs WHERE action = 'REGISTER_ACCOUNT' AND record_id = ?",
+        [selfregId],
+      );
+      expect(audit).toEqual({ user_id: selfregId, new_value: `${SELFREG_EMAIL} (viewer)` });
+      const login = await loginRoute.POST(req('/api/auth/login', {
+        method: 'POST', body: { email: SELFREG_EMAIL, password: SELFREG_PASSWORD },
+      }));
+      expect(login.status).toBe(200);
+      const cookie = sessionCookieFrom(login);
+      expect((await dashboardRoute.GET(req('/api/dashboard', { cookie }))).status).toBe(200);
+      expect((await usersRoute.GET(req('/api/users', { cookie }))).status).toBe(403);
+      expect((await demoRoute.POST(req('/api/demo', { method: 'POST', cookie }))).status).toBe(403);
+    });
+
+    it('refuses duplicate registration and never turns a registration into an admin', async () => {
+      const duplicate = await signupRoute.POST(req('/api/auth/signup', {
+        method: 'POST', body: { name: 'Again', email: SELFREG_EMAIL, password: SELFREG_PASSWORD },
+      }));
+      expect(duplicate.status).toBe(409);
+
+      // Even an explicit admin hint in the body is ignored: only the bootstrap account is an admin.
+      const res = await signupRoute.POST(req('/api/auth/signup', {
+        method: 'POST',
+        body: { name: 'Wannabe', email: 'wannabe@example.com', password: 'wannabe-pass-123', role: 'admin' },
+      }));
+      expect(res.status).toBe(201);
+      const body = await jsonBody<{ user: User }>(res);
+      expect(body.user.role).toBe('viewer');
+      const row = await queryOne<{ role: string }>('SELECT role FROM users WHERE id = ?', [body.user.id]);
+      expect(row?.role).toBe('viewer');
     });
 
     it('returns the same generic error for wrong passwords and unknown emails', async () => {
